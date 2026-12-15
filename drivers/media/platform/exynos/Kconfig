@@ -52,6 +52,19 @@ config MEDIA_EXYNOS
 
 config ONEUI3_FIMC_IS2_CAMERA_HEADER
         bool "OneUI3 camera hal dependency"
-        default y
+        default n
         help
           Enable some codes in a header file for OneUI3 camera hal.
+
+          This changes struct camera2_stream in fimc-is-metadata.h: it adds
+          enum camera_flip_mode mcsc_flip[MCSC_PORT_MAX] and
+          mcsc_flip_result[MCSC_PORT_MAX] after remosaic_rotation, which shifts
+          every field after it (reserved[], timeZone[], embedded shot) that the
+          kernel and the camera HAL exchange through shared buffers.
+
+          Only enable this for ROMs whose camera HAL is a genuine OneUI3 /
+          R-vendor build. On AOSP Q/R/S ROMs built against the OneUI2/Q-vendor
+          camera HAL (all ROMs where the R8.0 kernel's camera worked), this
+          option must stay off or the kernel<->HAL metadata ABI mismatches and
+          the camera dies. OneUI 3 builds must enable it explicitly (the
+          build.sh OneUI3 choice does).
