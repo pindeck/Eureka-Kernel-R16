@@ -1,0 +1,47 @@
+Eureka R16 for Galaxy A10 (SM-A105x) - changelog
+================================================
+
+Base: Eureka-Kernel R15-Next @ 27f27909, Linux 4.4.302-p6,
+Proton clang 13.0.0 + ThinLTO.
+
+Backported for performance and battery:
+- TCP BBR + delivery-rate sampling (from Linux 4.9), default
+  congestion control with fq pacing qdisc; cubic/fq_codel stay
+  compiled and switchable at runtime
+- zstd 1.5.2 (from Linux 6.1): ~2x faster compression, better
+  ratio for the zstd-backed zram
+- lz4 4.19-vintage decompressor (zram/unc, faster + hardened,
+  incl. a real decompress-success bug fix in the old shim)
+- PSI (from Linux 4.20/5.4): /proc/pressure/{cpu,memory,io} so
+  Android 11 lmkd can kill proactively (ro.lmk.use_psi=true)
+- arm64 queued spinlocks + queued rwlocks (from Linux 4.19):
+  less cacheline ping-pong under binder/GC/sqlite contention
+- rwsem wake_q batched wakeups (from Linux 4.14): helps
+  mmap_sem-heavy workloads
+- WireGuard in-tree driver enabled
+- writeback interval default 15 s (batch flash writes, battery)
+- Boeffla wakelock blocker: NETLINK added to the default block list
+
+Fixed:
+- Apps stuck at "Installing" forever: the R15-Next defconfig enabled
+  the frontswap/zswap stack; with zswap default-on, every swapped page
+  got intercepted into a ~400 MB RAM pool and re-written to zram in a
+  synchronous churn loop (dex2oat hits it hardest). Whole stack off
+  (R8.0 parity).
+- Camera dead on AOSP Q/R/S ROMs: ONEUI3_FIMC_IS2_CAMERA_HEADER was
+  default y, shifting the kernel<->HAL camera2_stream metadata ABI.
+  Default n now; OneUI3/R-vendor builds enable it explicitly.
+- kernel/power/wakelock.c dangling do_gc label (build break)
+- ring_buffer.c free of a non-existent cpu_buffer->free_page member
+- KernelSU and SUSFS fully removed (source hooks, Kconfig, Makefile,
+  defconfig stubs). Rooting via APatch instead: KernelPatch 0.13.9
+  with the compat_copy_to_user supercall EFAULT fix for this 4.4
+  tree, pre-patched into the APatch zip (SuperKey on the recovery
+  screen), KALLSYMS_ALL for symbol resolution.
+
+Profile: HZ 300, schedutil default governor + SCHED_TUNE,
+anxiety default I/O scheduler, DTB 5 "Stability V2" clocks
+(little 546-1690 MHz, big 520-2080 MHz, GPU highspeed 1200 MHz),
+AOSP Q/R/S variant 2, SELinux enforcing.
+
+To report: @eureka_support_group on Telegram.

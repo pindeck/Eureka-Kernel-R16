@@ -1,0 +1,251 @@
+From bf0595442e03b1fbe70f6370f30128b0be69edc1 Mon Sep 17 00:00:00 2001
+From: Eureka Dev <dev@eureka.local>
+Date: Tue, 15 Dec 2026 08:07:25 +0000
+Subject: [PATCH 8/9] arm64: configs: enable backports for all devices;
+ document APatch
+
+All seven exynos7885 defconfigs (a10, a20, a20e, a30, a30s, a40, m20):
+
+- CONFIG_WIREGUARD=y - WireGuard was present but never enabled
+- CONFIG_TCP_CONG_CUBIC=y + CONFIG_DEFAULT_CUBIC=y - cubic was not
+  even built; default CC is now cubic (was westwood+)
+- CONFIG_TCP_CONG_BBR=y - backported BBR available
+- CONFIG_NET_SCH_FQ=y - fq source existed but was not enabled (the
+  pacing qdisc BBR wants)
+- CONFIG_PSI=y - pressure stall info for lmkd
+- CONFIG_KALLSYMS=y + CONFIG_KALLSYMS_ALL=y - KernelPatch (APatch)
+  symbol resolution
+- CONFIG_SCHEDSTATS off - release builds don't need the overhead
+
+NOTES.md: document APatch rooting (replaces KernelSU/SUSFS) and the
+backported features.
+---
+ NOTES.md                                     | 33 ++++++++++++++++++++
+ arch/arm64/configs/exynos7885-a10_defconfig  | 10 +++++-
+ arch/arm64/configs/exynos7885-a20_defconfig  | 10 +++++-
+ arch/arm64/configs/exynos7885-a20e_defconfig | 10 +++++-
+ arch/arm64/configs/exynos7885-a30_defconfig  | 10 +++++-
+ arch/arm64/configs/exynos7885-a30s_defconfig | 10 +++++-
+ arch/arm64/configs/exynos7885-a40_defconfig  | 10 +++++-
+ arch/arm64/configs/exynos7885-m20_defconfig  | 10 +++++-
+ 8 files changed, 96 insertions(+), 7 deletions(-)
+
+diff --git a/NOTES.md b/NOTES.md
+index 87cb1ab5..590a7dd8 100644
+--- a/NOTES.md
++++ b/NOTES.md
+@@ -59,3 +59,36 @@ run "./build.sh dtb"
+ 
+ To regenerate all prebuilt custom DTBs in the source (Sound driver compatibility and selinux type are already taken care by the script!):
+ run "./build.sh dtb auto"
++
++## Rooting (APatch) - replaces KernelSU/SUSFS
++
++This kernel no longer carries any KernelSU or SUSFS integration. It is
++rooted with APatch instead:
++
++1. Build the kernel as usual and flash the boot image.
++2. Install the APatch app (https://github.com/bmax121/APatch) and patch
++   the boot image with KernelPatch (KP) from the app; APatch patches the
++   kernel binary directly and needs no source-side hooks.
++3. CONFIG_KALLSYMS=y and CONFIG_KALLSYMS_ALL=y are enabled in all
++   defconfigs so KernelPatch can resolve symbols in the built image.
++
++Do not strip symbols from the built Image (objcopy -S) if you want the
++most reliable KP experience.
++
++## Backported features in this tree (from upstream Linux)
++
++- TCP BBR congestion control + delivery-rate sampling (from 4.9);
++  select with: sysctl -w net.ipv4.tcp_congestion_control=bbr and
++  net.core.default_qdisc=fq (both BBR and cubic are built, cubic stays
++  the default). BBR is incompatible with MPTCP (both use the same
++  skb cb storage).
++- WireGuard is compiled in (CONFIG_WIREGUARD=y).
++- zstd 1.5.2 (from 6.1) - zram's default compressor is much faster now.
++- lz4 updated to the 4.19 implementation.
++- PSI (/proc/pressure/{cpu,memory,io}, from 4.20/5.4, global accounting);
++  Android 11 lmkd can use it via ro.lmk.use_psi=true.
++- arm64 queued spinlocks + queued rwlocks (from 4.19) instead of ticket
++  locks - less cacheline bouncing on the 8-core big.LITTLE.
++- rwsem wakeup logic updated to the 4.14 wake_q batched-wakeup
++  implementation (less wait_lock hold time; helps mmap_sem users).
++- SCHEDSTATS is disabled in release defconfigs (context-switch overhead).
+diff --git a/arch/arm64/configs/exynos7885-a10_defconfig b/arch/arm64/configs/exynos7885-a10_defconfig
+index d9bd438e..7614c77d 100644
+--- a/arch/arm64/configs/exynos7885-a10_defconfig
++++ b/arch/arm64/configs/exynos7885-a10_defconfig
+@@ -682,7 +682,7 @@ CONFIG_DEBUG_SECTION_MISMATCH=y
+ CONFIG_MAGIC_SYSRQ=y
+ CONFIG_PANIC_TIMEOUT=5
+ # CONFIG_SCHED_DEBUG is not set
+-CONFIG_SCHEDSTATS=y
++# CONFIG_SCHEDSTATS is not set
+ CONFIG_STACKTRACE=y
+ CONFIG_STRICT_DEVMEM=y
+ CONFIG_MACH_EXYNOS7885_A10_OPEN=y
+@@ -716,3 +716,11 @@ CONFIG_CRYPTO_SHA1_ARM64_CE=y
+ CONFIG_CRYPTO_SHA2_ARM64_CE=y
+ CONFIG_CRYPTO_AES_ARM64_CE_BLK=y
+ CONFIG_CRYPTO_CRC32_ARM64=y
++
++# --- performance backports ---
++CONFIG_WIREGUARD=y
++CONFIG_TCP_CONG_CUBIC=y
++CONFIG_TCP_CONG_BBR=y
++CONFIG_DEFAULT_CUBIC=y
++CONFIG_NET_SCH_FQ=y
++CONFIG_PSI=y
+diff --git a/arch/arm64/configs/exynos7885-a20_defconfig b/arch/arm64/configs/exynos7885-a20_defconfig
+index 29813246..9348b04c 100644
+--- a/arch/arm64/configs/exynos7885-a20_defconfig
++++ b/arch/arm64/configs/exynos7885-a20_defconfig
+@@ -708,7 +708,7 @@ CONFIG_DEBUG_SECTION_MISMATCH=y
+ CONFIG_MAGIC_SYSRQ=y
+ CONFIG_PANIC_TIMEOUT=5
+ # CONFIG_SCHED_DEBUG is not set
+-CONFIG_SCHEDSTATS=y
++# CONFIG_SCHEDSTATS is not set
+ CONFIG_STACKTRACE=y
+ CONFIG_STRICT_DEVMEM=y
+ CONFIG_MACH_EXYNOS7885_A20_GLOBAL=y
+@@ -742,3 +742,11 @@ CONFIG_CRYPTO_SHA1_ARM64_CE=y
+ CONFIG_CRYPTO_SHA2_ARM64_CE=y
+ CONFIG_CRYPTO_AES_ARM64_CE_BLK=y
+ CONFIG_CRYPTO_CRC32_ARM64=y
++
++# --- performance backports ---
++CONFIG_WIREGUARD=y
++CONFIG_TCP_CONG_CUBIC=y
++CONFIG_TCP_CONG_BBR=y
++CONFIG_DEFAULT_CUBIC=y
++CONFIG_NET_SCH_FQ=y
++CONFIG_PSI=y
+diff --git a/arch/arm64/configs/exynos7885-a20e_defconfig b/arch/arm64/configs/exynos7885-a20e_defconfig
+index e184497e..344dea09 100644
+--- a/arch/arm64/configs/exynos7885-a20e_defconfig
++++ b/arch/arm64/configs/exynos7885-a20e_defconfig
+@@ -708,7 +708,7 @@ CONFIG_DEBUG_SECTION_MISMATCH=y
+ CONFIG_MAGIC_SYSRQ=y
+ CONFIG_PANIC_TIMEOUT=5
+ # CONFIG_SCHED_DEBUG is not set
+-CONFIG_SCHEDSTATS=y
++# CONFIG_SCHEDSTATS is not set
+ CONFIG_STACKTRACE=y
+ CONFIG_STRICT_DEVMEM=y
+ CONFIG_MACH_EXYNOS7885_A20e_OPEN=y
+@@ -742,3 +742,11 @@ CONFIG_CRYPTO_SHA1_ARM64_CE=y
+ CONFIG_CRYPTO_SHA2_ARM64_CE=y
+ CONFIG_CRYPTO_AES_ARM64_CE_BLK=y
+ CONFIG_CRYPTO_CRC32_ARM64=y
++
++# --- performance backports ---
++CONFIG_WIREGUARD=y
++CONFIG_TCP_CONG_CUBIC=y
++CONFIG_TCP_CONG_BBR=y
++CONFIG_DEFAULT_CUBIC=y
++CONFIG_NET_SCH_FQ=y
++CONFIG_PSI=y
+diff --git a/arch/arm64/configs/exynos7885-a30_defconfig b/arch/arm64/configs/exynos7885-a30_defconfig
+index 5c9c6934..056008e5 100644
+--- a/arch/arm64/configs/exynos7885-a30_defconfig
++++ b/arch/arm64/configs/exynos7885-a30_defconfig
+@@ -713,7 +713,7 @@ CONFIG_DEBUG_SECTION_MISMATCH=y
+ CONFIG_MAGIC_SYSRQ=y
+ CONFIG_PANIC_TIMEOUT=5
+ # CONFIG_SCHED_DEBUG is not set
+-CONFIG_SCHEDSTATS=y
++# CONFIG_SCHEDSTATS is not set
+ CONFIG_STACKTRACE=y
+ CONFIG_STRICT_DEVMEM=y
+ CONFIG_MACH_EXYNOS7885_A30_OPEN=y
+@@ -748,3 +748,11 @@ CONFIG_CRYPTO_SHA1_ARM64_CE=y
+ CONFIG_CRYPTO_SHA2_ARM64_CE=y
+ CONFIG_CRYPTO_AES_ARM64_CE_BLK=y
+ CONFIG_CRYPTO_CRC32_ARM64=y
++
++# --- performance backports ---
++CONFIG_WIREGUARD=y
++CONFIG_TCP_CONG_CUBIC=y
++CONFIG_TCP_CONG_BBR=y
++CONFIG_DEFAULT_CUBIC=y
++CONFIG_NET_SCH_FQ=y
++CONFIG_PSI=y
+diff --git a/arch/arm64/configs/exynos7885-a30s_defconfig b/arch/arm64/configs/exynos7885-a30s_defconfig
+index 62e03f59..96601bc6 100644
+--- a/arch/arm64/configs/exynos7885-a30s_defconfig
++++ b/arch/arm64/configs/exynos7885-a30s_defconfig
+@@ -717,7 +717,7 @@ CONFIG_DEBUG_SECTION_MISMATCH=y
+ CONFIG_MAGIC_SYSRQ=y
+ CONFIG_PANIC_TIMEOUT=5
+ # CONFIG_SCHED_DEBUG is not set
+-CONFIG_SCHEDSTATS=y
++# CONFIG_SCHEDSTATS is not set
+ CONFIG_STACKTRACE=y
+ CONFIG_STRICT_DEVMEM=y
+ CONFIG_MACH_EXYNOS7885_A30s_OPEN=y
+@@ -751,3 +751,11 @@ CONFIG_CRYPTO_SHA1_ARM64_CE=y
+ CONFIG_CRYPTO_SHA2_ARM64_CE=y
+ CONFIG_CRYPTO_AES_ARM64_CE_BLK=y
+ CONFIG_CRYPTO_CRC32_ARM64=y
++
++# --- performance backports ---
++CONFIG_WIREGUARD=y
++CONFIG_TCP_CONG_CUBIC=y
++CONFIG_TCP_CONG_BBR=y
++CONFIG_DEFAULT_CUBIC=y
++CONFIG_NET_SCH_FQ=y
++CONFIG_PSI=y
+diff --git a/arch/arm64/configs/exynos7885-a40_defconfig b/arch/arm64/configs/exynos7885-a40_defconfig
+index 4985a510..51232313 100644
+--- a/arch/arm64/configs/exynos7885-a40_defconfig
++++ b/arch/arm64/configs/exynos7885-a40_defconfig
+@@ -714,7 +714,7 @@ CONFIG_DEBUG_SECTION_MISMATCH=y
+ CONFIG_MAGIC_SYSRQ=y
+ CONFIG_PANIC_TIMEOUT=5
+ # CONFIG_SCHED_DEBUG is not set
+-CONFIG_SCHEDSTATS=y
++# CONFIG_SCHEDSTATS is not set
+ CONFIG_STACKTRACE=y
+ CONFIG_STRICT_DEVMEM=y
+ CONFIG_MACH_EXYNOS7885_A40_OPEN=y
+@@ -752,3 +752,11 @@ CONFIG_CRYPTO_SHA1_ARM64_CE=y
+ CONFIG_CRYPTO_SHA2_ARM64_CE=y
+ CONFIG_CRYPTO_AES_ARM64_CE_BLK=y
+ CONFIG_CRYPTO_CRC32_ARM64=y
++
++# --- performance backports ---
++CONFIG_WIREGUARD=y
++CONFIG_TCP_CONG_CUBIC=y
++CONFIG_TCP_CONG_BBR=y
++CONFIG_DEFAULT_CUBIC=y
++CONFIG_NET_SCH_FQ=y
++CONFIG_PSI=y
+diff --git a/arch/arm64/configs/exynos7885-m20_defconfig b/arch/arm64/configs/exynos7885-m20_defconfig
+index 458209f8..6d98450d 100644
+--- a/arch/arm64/configs/exynos7885-m20_defconfig
++++ b/arch/arm64/configs/exynos7885-m20_defconfig
+@@ -681,7 +681,7 @@ CONFIG_BOOTPARAM_HARDLOCKUP_PANIC=y
+ CONFIG_BOOTPARAM_SOFTLOCKUP_PANIC=y
+ CONFIG_PANIC_TIMEOUT=5
+ # CONFIG_SCHED_DEBUG is not set
+-CONFIG_SCHEDSTATS=y
++# CONFIG_SCHEDSTATS is not set
+ # CONFIG_DEBUG_PREEMPT is not set
+ CONFIG_STACKTRACE=y
+ CONFIG_DEBUG_BUGVERBOSE=y
+@@ -710,3 +710,11 @@ CONFIG_ARM64_CRYPTO=y
+ CONFIG_CRYPTO_SHA1_ARM64_CE=y
+ CONFIG_CRYPTO_SHA2_ARM64_CE=y
+ CONFIG_CRYPTO_AES_ARM64_CE_BLK=y
++
++# --- performance backports ---
++CONFIG_WIREGUARD=y
++CONFIG_TCP_CONG_CUBIC=y
++CONFIG_TCP_CONG_BBR=y
++CONFIG_DEFAULT_CUBIC=y
++CONFIG_NET_SCH_FQ=y
++CONFIG_PSI=y
+-- 
+2.47.3
+

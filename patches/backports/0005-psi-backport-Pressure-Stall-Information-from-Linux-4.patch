@@ -1,0 +1,1452 @@
+From d5966ff88666d767c7eedd85a13aff36fc2f1e39 Mon Sep 17 00:00:00 2001
+From: Eureka Dev <dev@eureka.local>
+Date: Tue, 15 Dec 2026 07:43:29 +0000
+Subject: [PATCH 5/9] psi: backport Pressure Stall Information from Linux
+ 4.20/5.4
+
+Port PSI so Android 11's lmkd can drive low-memory kills from
+/proc/pressure/{cpu,memory,io} instead of vmpressure thresholds.
+
+Global accounting port based on upstream v4.20 psi.c (the delayed_work
+based trigger machinery - 5.4's kthread_delayed_work triggers would
+require the 4.15 timer rework):
+
+- kernel/sched/psi.c (4.20, adapted): #undef CONFIG_CGROUPS locally so
+  only the global psi_system group is compiled (per-cgroup PSI is not
+  wired into this kernel's cgroup code); rq_flags locking replaced with
+  4.4 raw rq->lock; PF_MEMSTALL replaced by a task_struct in_memstall
+  bit (no free PF flag bit in this tree); local fixed-point EMA helpers
+  (calc_load/calc_load_n/fixed_power_int from 4.9 loadavg) for the
+  avg10/60/300 computation
+- include/linux/psi.h, psi_types.h (4.20), psi.h API unchanged
+- task_struct: psi_flags, in_memstall, sched_psi_wake_requeue (5.4)
+- kernel/sched/stats.h: psi_enqueue/psi_dequeue/psi_ttwu_dequeue/
+  psi_task_tick hooks (5.4 wording, in_memstall variant)
+- kernel/sched/sched.h: include linux/psi.h + move the stats.h include
+  below the rq lock helpers (as 5.4 does; needed by psi_ttwu_dequeue)
+- kernel/sched/core.c: hooks in enqueue_task/dequeue_task, ttwu
+  migration, scheduler_tick (psi_task_tick), psi_init() in sched_init
+- mm: memstall sections in __perform_reclaim + direct compaction
+  (page_alloc.c), try_to_free_mem_cgroup_pages + balance_pgdat
+  (vmscan.c), matching 5.4 placement on this tree's reclaim paths
+- workqueue: track worker->last_func + wq_worker_last_func() (needed
+  so PSI's periodic aggregation can shut off without ping-ponging)
+- init/Kconfig: PSI + PSI_DEFAULT_DISABLED (default enabled; Android
+  ROMs can gate with kernel.psi_enable)
+
+Compile-verified: full kernel/sched/ + mm/ + workqueue + kthread build
+clean (94 objects).
+---
+ include/linux/psi.h         |  54 +++
+ include/linux/psi_types.h   |  92 ++++
+ include/linux/sched.h       |   8 +-
+ init/Kconfig                |  18 +
+ kernel/sched/Makefile       |   3 +-
+ kernel/sched/core.c         |  12 +-
+ kernel/sched/psi.c          | 841 ++++++++++++++++++++++++++++++++++++
+ kernel/sched/sched.h        |   5 +-
+ kernel/sched/stats.h        |  85 ++++
+ kernel/workqueue.c          |  16 +
+ kernel/workqueue_internal.h |   2 +
+ mm/page_alloc.c             |   7 +
+ mm/vmscan.c                 |  10 +
+ 13 files changed, 1148 insertions(+), 5 deletions(-)
+ create mode 100644 include/linux/psi.h
+ create mode 100644 include/linux/psi_types.h
+ create mode 100644 kernel/sched/psi.c
+
+diff --git a/include/linux/psi.h b/include/linux/psi.h
+new file mode 100644
+index 00000000..7006008d
+--- /dev/null
++++ b/include/linux/psi.h
+@@ -0,0 +1,54 @@
++#ifndef _LINUX_PSI_H
++#define _LINUX_PSI_H
++
++#include <linux/jump_label.h>
++#include <linux/psi_types.h>
++#include <linux/sched.h>
++
++struct seq_file;
++struct css_set;
++
++#ifdef CONFIG_PSI
++
++extern struct static_key_false psi_disabled;
++
++void psi_init(void);
++
++void psi_task_change(struct task_struct *task, int clear, int set);
++
++void psi_memstall_tick(struct task_struct *task, int cpu);
++void psi_memstall_enter(unsigned long *flags);
++void psi_memstall_leave(unsigned long *flags);
++
++int psi_show(struct seq_file *s, struct psi_group *group, enum psi_res res);
++
++#ifdef CONFIG_CGROUPS
++int psi_cgroup_alloc(struct cgroup *cgrp);
++void psi_cgroup_free(struct cgroup *cgrp);
++void cgroup_move_task(struct task_struct *p, struct css_set *to);
++#endif
++
++#else /* CONFIG_PSI */
++
++static inline void psi_init(void) {}
++
++static inline void psi_memstall_enter(unsigned long *flags) {}
++static inline void psi_memstall_leave(unsigned long *flags) {}
++
++#ifdef CONFIG_CGROUPS
++static inline int psi_cgroup_alloc(struct cgroup *cgrp)
++{
++	return 0;
++}
++static inline void psi_cgroup_free(struct cgroup *cgrp)
++{
++}
++static inline void cgroup_move_task(struct task_struct *p, struct css_set *to)
++{
++	rcu_assign_pointer(p->cgroups, to);
++}
++#endif
++
++#endif /* CONFIG_PSI */
++
++#endif /* _LINUX_PSI_H */
+diff --git a/include/linux/psi_types.h b/include/linux/psi_types.h
+new file mode 100644
+index 00000000..2cf422db
+--- /dev/null
++++ b/include/linux/psi_types.h
+@@ -0,0 +1,92 @@
++#ifndef _LINUX_PSI_TYPES_H
++#define _LINUX_PSI_TYPES_H
++
++#include <linux/seqlock.h>
++#include <linux/types.h>
++
++#ifdef CONFIG_PSI
++
++/* Tracked task states */
++enum psi_task_count {
++	NR_IOWAIT,
++	NR_MEMSTALL,
++	NR_RUNNING,
++	NR_PSI_TASK_COUNTS,
++};
++
++/* Task state bitmasks */
++#define TSK_IOWAIT	(1 << NR_IOWAIT)
++#define TSK_MEMSTALL	(1 << NR_MEMSTALL)
++#define TSK_RUNNING	(1 << NR_RUNNING)
++
++/* Resources that workloads could be stalled on */
++enum psi_res {
++	PSI_IO,
++	PSI_MEM,
++	PSI_CPU,
++	NR_PSI_RESOURCES,
++};
++
++/*
++ * Pressure states for each resource:
++ *
++ * SOME: Stalled tasks & working tasks
++ * FULL: Stalled tasks & no working tasks
++ */
++enum psi_states {
++	PSI_IO_SOME,
++	PSI_IO_FULL,
++	PSI_MEM_SOME,
++	PSI_MEM_FULL,
++	PSI_CPU_SOME,
++	/* Only per-CPU, to weigh the CPU in the global average: */
++	PSI_NONIDLE,
++	NR_PSI_STATES,
++};
++
++struct psi_group_cpu {
++	/* 1st cacheline updated by the scheduler */
++
++	/* Aggregator needs to know of concurrent changes */
++	seqcount_t seq ____cacheline_aligned_in_smp;
++
++	/* States of the tasks belonging to this group */
++	unsigned int tasks[NR_PSI_TASK_COUNTS];
++
++	/* Period time sampling buckets for each state of interest (ns) */
++	u32 times[NR_PSI_STATES];
++
++	/* Time of last task change in this group (rq_clock) */
++	u64 state_start;
++
++	/* 2nd cacheline updated by the aggregator */
++
++	/* Delta detection against the sampling buckets */
++	u32 times_prev[NR_PSI_STATES] ____cacheline_aligned_in_smp;
++};
++
++struct psi_group {
++	/* Protects data updated during an aggregation */
++	struct mutex stat_lock;
++
++	/* Per-cpu task state & time tracking */
++	struct psi_group_cpu __percpu *pcpu;
++
++	/* Periodic aggregation state */
++	u64 total_prev[NR_PSI_STATES - 1];
++	u64 last_update;
++	u64 next_update;
++	struct delayed_work clock_work;
++
++	/* Total stall times and sampled pressure averages */
++	u64 total[NR_PSI_STATES - 1];
++	unsigned long avg[NR_PSI_STATES - 1][3];
++};
++
++#else /* CONFIG_PSI */
++
++struct psi_group { };
++
++#endif /* CONFIG_PSI */
++
++#endif /* _LINUX_PSI_TYPES_H */
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index d02203fd..8530132c 100755
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -1720,7 +1720,13 @@ struct task_struct {
+ 
+ 	/* unserialized, strictly 'current' */
+ 	unsigned in_execve:1; /* bit to tell LSMs we're in execve */
+-	unsigned in_iowait:1;
++	unsigned		in_iowait:1;
++#ifdef CONFIG_PSI
++	/* Pressure stall state */
++	unsigned int		psi_flags;
++	unsigned in_memstall:1;		/* stalled due to lack of memory */
++	unsigned sched_psi_wake_requeue:1;
++#endif
+ #ifdef CONFIG_MEMCG
+ 	unsigned memcg_may_oom:1;
+ #endif
+diff --git a/init/Kconfig b/init/Kconfig
+index 421b58da..9202691b 100755
+--- a/init/Kconfig
++++ b/init/Kconfig
+@@ -452,6 +452,24 @@ config TASKSTATS
+ 
+ 	  Say N if unsure.
+ 
++config PSI
++	bool "Pressure stall information tracking"
++	help
++	  Collect metrics of how long tasks have been stalled due to
++	  waiting for CPU time, or due to IO/memory. This information
++	  is used by Android's lmkd for proactive low memory killing.
++	  (Backported from Linux 5.4, global accounting only.)
++
++	  Say N if unsure.
++
++config PSI_DEFAULT_DISABLED
++	bool "Disabled by default"
++	depends on PSI
++	help
++	  If set, pressure information tracking will be disabled by
++	  default at boot. Kernel boot parameter psi_enable can be
++	  used to override.
++
+ config TASK_DELAY_ACCT
+ 	bool "Enable per-task delay accounting"
+ 	depends on TASKSTATS
+diff --git a/kernel/sched/Makefile b/kernel/sched/Makefile
+index 82eb026e..cb7ce272 100755
+--- a/kernel/sched/Makefile
++++ b/kernel/sched/Makefile
+@@ -15,7 +15,8 @@ ifneq ($(CONFIG_SCHED_OMIT_FRAME_POINTER),y)
+ CFLAGS_core.o := $(PROFILING) -fno-omit-frame-pointer
+ endif
+ 
+-obj-y += core.o loadavg.o clock.o cputime.o
++obj-y += core.o
++obj-$(CONFIG_PSI) += psi.o loadavg.o clock.o cputime.o
+ obj-y += idle_task.o fair.o rt.o deadline.o stop_task.o
+ obj-y += wait.o swait.o swork.o completion.o idle.o
+ obj-$(CONFIG_SMP) += cpupri.o cpudeadline.o energy.o
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index df847308..d8bb887a 100755
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -921,16 +921,20 @@ static void set_load_weight(struct task_struct *p)
+ static inline void enqueue_task(struct rq *rq, struct task_struct *p, int flags)
+ {
+ 	update_rq_clock(rq);
+-	if (!(flags & ENQUEUE_RESTORE))
++	if (!(flags & ENQUEUE_RESTORE)) {
+ 		sched_info_queued(rq, p);
++		psi_enqueue(p, flags & ENQUEUE_WAKEUP);
++	}
+ 	p->sched_class->enqueue_task(rq, p, flags);
+ }
+ 
+ static inline void dequeue_task(struct rq *rq, struct task_struct *p, int flags)
+ {
+ 	update_rq_clock(rq);
+-	if (!(flags & DEQUEUE_SAVE))
++	if (!(flags & DEQUEUE_SAVE)) {
+ 		sched_info_dequeued(rq, p);
++		psi_dequeue(p, flags & DEQUEUE_SLEEP);
++	}
+ 	p->sched_class->dequeue_task(rq, p, flags);
+ }
+ 
+@@ -2303,6 +2307,7 @@ try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
+ 	cpu = select_task_rq(p, p->wake_cpu, SD_BALANCE_WAKE, wake_flags);
+ 	if (task_cpu(p) != cpu) {
+ 		wake_flags |= WF_MIGRATED;
++		psi_ttwu_dequeue(p);
+ 		set_task_cpu(p, cpu);
+ 	}
+ #endif /* CONFIG_SMP */
+@@ -3179,6 +3184,7 @@ void scheduler_tick(void)
+ 	curr->sched_class->task_tick(rq, curr, 0);
+ 	update_cpu_load_active(rq);
+ 	calc_global_load_tick(rq);
++	psi_task_tick(rq);
+ 	raw_spin_unlock(&rq->lock);
+ 
+ 	perf_event_task_tick();
+@@ -8194,6 +8200,8 @@ void __init sched_init(void)
+ #endif
+ 	init_sched_fair_class();
+ 
++	psi_init();
++
+ 	scheduler_running = 1;
+ }
+ 
+diff --git a/kernel/sched/psi.c b/kernel/sched/psi.c
+new file mode 100644
+index 00000000..1988bbe8
+--- /dev/null
++++ b/kernel/sched/psi.c
+@@ -0,0 +1,841 @@
++/*
++ * Pressure stall information for CPU, memory and IO
++ *
++ * Copyright (c) 2018 Facebook, Inc.
++ * Author: Johannes Weiner <hannes@cmpxchg.org>
++ *
++ * When CPU, memory and IO are contended, tasks experience delays that
++ * reduce throughput and introduce latencies into the workload. Memory
++ * and IO contention, in addition, can cause a full loss of forward
++ * progress in which the CPU goes idle.
++ *
++ * This code aggregates individual task delays into resource pressure
++ * metrics that indicate problems with both workload health and
++ * resource utilization.
++ *
++ *			Model
++ *
++ * The time in which a task can execute on a CPU is our baseline for
++ * productivity. Pressure expresses the amount of time in which this
++ * potential cannot be realized due to resource contention.
++ *
++ * This concept of productivity has two components: the workload and
++ * the CPU. To measure the impact of pressure on both, we define two
++ * contention states for a resource: SOME and FULL.
++ *
++ * In the SOME state of a given resource, one or more tasks are
++ * delayed on that resource. This affects the workload's ability to
++ * perform work, but the CPU may still be executing other tasks.
++ *
++ * In the FULL state of a given resource, all non-idle tasks are
++ * delayed on that resource such that nobody is advancing and the CPU
++ * goes idle. This leaves both workload and CPU unproductive.
++ *
++ * (Naturally, the FULL state doesn't exist for the CPU resource.)
++ *
++ *	SOME = nr_delayed_tasks != 0
++ *	FULL = nr_delayed_tasks != 0 && nr_running_tasks == 0
++ *
++ * The percentage of wallclock time spent in those compound stall
++ * states gives pressure numbers between 0 and 100 for each resource,
++ * where the SOME percentage indicates workload slowdowns and the FULL
++ * percentage indicates reduced CPU utilization:
++ *
++ *	%SOME = time(SOME) / period
++ *	%FULL = time(FULL) / period
++ *
++ *			Multiple CPUs
++ *
++ * The more tasks and available CPUs there are, the more work can be
++ * performed concurrently. This means that the potential that can go
++ * unrealized due to resource contention *also* scales with non-idle
++ * tasks and CPUs.
++ *
++ * Consider a scenario where 257 number crunching tasks are trying to
++ * run concurrently on 256 CPUs. If we simply aggregated the task
++ * states, we would have to conclude a CPU SOME pressure number of
++ * 100%, since *somebody* is waiting on a runqueue at all
++ * times. However, that is clearly not the amount of contention the
++ * workload is experiencing: only one out of 256 possible exceution
++ * threads will be contended at any given time, or about 0.4%.
++ *
++ * Conversely, consider a scenario of 4 tasks and 4 CPUs where at any
++ * given time *one* of the tasks is delayed due to a lack of memory.
++ * Again, looking purely at the task state would yield a memory FULL
++ * pressure number of 0%, since *somebody* is always making forward
++ * progress. But again this wouldn't capture the amount of execution
++ * potential lost, which is 1 out of 4 CPUs, or 25%.
++ *
++ * To calculate wasted potential (pressure) with multiple processors,
++ * we have to base our calculation on the number of non-idle tasks in
++ * conjunction with the number of available CPUs, which is the number
++ * of potential execution threads. SOME becomes then the proportion of
++ * delayed tasks to possibe threads, and FULL is the share of possible
++ * threads that are unproductive due to delays:
++ *
++ *	threads = min(nr_nonidle_tasks, nr_cpus)
++ *	   SOME = min(nr_delayed_tasks / threads, 1)
++ *	   FULL = (threads - min(nr_running_tasks, threads)) / threads
++ *
++ * For the 257 number crunchers on 256 CPUs, this yields:
++ *
++ *	threads = min(257, 256)
++ *	   SOME = min(1 / 256, 1)             = 0.4%
++ *	   FULL = (256 - min(257, 256)) / 256 = 0%
++ *
++ * For the 1 out of 4 memory-delayed tasks, this yields:
++ *
++ *	threads = min(4, 4)
++ *	   SOME = min(1 / 4, 1)               = 25%
++ *	   FULL = (4 - min(3, 4)) / 4         = 25%
++ *
++ * [ Substitute nr_cpus with 1, and you can see that it's a natural
++ *   extension of the single-CPU model. ]
++ *
++ *			Implementation
++ *
++ * To assess the precise time spent in each such state, we would have
++ * to freeze the system on task changes and start/stop the state
++ * clocks accordingly. Obviously that doesn't scale in practice.
++ *
++ * Because the scheduler aims to distribute the compute load evenly
++ * among the available CPUs, we can track task state locally to each
++ * CPU and, at much lower frequency, extrapolate the global state for
++ * the cumulative stall times and the running averages.
++ *
++ * For each runqueue, we track:
++ *
++ *	   tSOME[cpu] = time(nr_delayed_tasks[cpu] != 0)
++ *	   tFULL[cpu] = time(nr_delayed_tasks[cpu] && !nr_running_tasks[cpu])
++ *	tNONIDLE[cpu] = time(nr_nonidle_tasks[cpu] != 0)
++ *
++ * and then periodically aggregate:
++ *
++ *	tNONIDLE = sum(tNONIDLE[i])
++ *
++ *	   tSOME = sum(tSOME[i] * tNONIDLE[i]) / tNONIDLE
++ *	   tFULL = sum(tFULL[i] * tNONIDLE[i]) / tNONIDLE
++ *
++ *	   %SOME = tSOME / period
++ *	   %FULL = tFULL / period
++ *
++ * This gives us an approximation of pressure that is practical
++ * cost-wise, yet way more sensitive and accurate than periodic
++ * sampling of the aggregate task states would be.
++ */
++
++#include <linux/seq_file.h>
++#include <linux/proc_fs.h>
++#include <linux/seqlock.h>
++#include <linux/cgroup.h>
++#include <linux/module.h>
++#include <linux/sched.h>
++#include <linux/psi.h>
++#include "sched.h"
++
++/* 4.4 port: per-cgroup PSI is not wired into this kernel's cgroup
++ * implementation; compile the global-only code paths. */
++#undef CONFIG_CGROUPS
++
++/*
++ * Local fixed-point EMA helpers from Linux 4.9+ kernel/sched/loadavg.c
++ * (calc_load_n/fixed_power_int) and include/linux/sched/loadavg.h
++ * (calc_load, LOAD_INT, LOAD_FRAC), used for the pressure averages.
++ */
++#ifndef LOAD_INT
++#define LOAD_INT(x) ((x) >> FSHIFT)
++#define LOAD_FRAC(x) LOAD_INT(((x) & (FIXED_1-1)) * 100)
++#endif
++
++static unsigned long
++psi_fixed_power_int(unsigned long x, unsigned int frac_bits, unsigned int n)
++{
++	unsigned long result = 1UL << frac_bits;
++
++	if (n) {
++		for (;;) {
++			if (n & 1) {
++				result *= x;
++				result += 1UL << (frac_bits - 1);
++				result >>= frac_bits;
++			}
++			n >>= 1;
++			if (!n)
++				break;
++			x *= x;
++			x += 1UL << (frac_bits - 1);
++			x >>= frac_bits;
++		}
++	}
++
++	return result;
++}
++
++static unsigned long
++psi_calc_load(unsigned long load, unsigned long exp, unsigned long active)
++{
++	unsigned long newload;
++
++	newload = load * exp + active * (FIXED_1 - exp);
++	if (active >= load)
++		newload += FIXED_1 - 1;
++
++	return newload / FIXED_1;
++}
++
++static unsigned long
++psi_calc_load_n(unsigned long load, unsigned long exp,
++		unsigned long active, unsigned int n)
++{
++	return psi_calc_load(load, psi_fixed_power_int(exp, FSHIFT, n), active);
++}
++
++static int psi_bug __read_mostly;
++
++DEFINE_STATIC_KEY_FALSE(psi_disabled);
++
++#ifdef CONFIG_PSI_DEFAULT_DISABLED
++bool psi_enable;
++#else
++bool psi_enable = true;
++#endif
++static int __init setup_psi(char *str)
++{
++	return kstrtobool(str, &psi_enable) == 0;
++}
++__setup("psi=", setup_psi);
++
++/* Running averages - we need to be higher-res than loadavg */
++#define PSI_FREQ	(2*HZ+1)	/* 2 sec intervals */
++#define EXP_10s		1677		/* 1/exp(2s/10s) as fixed-point */
++#define EXP_60s		1981		/* 1/exp(2s/60s) */
++#define EXP_300s	2034		/* 1/exp(2s/300s) */
++
++/* Sampling frequency in nanoseconds */
++static u64 psi_period __read_mostly;
++
++/* System-level pressure and stall tracking */
++static DEFINE_PER_CPU(struct psi_group_cpu, system_group_pcpu);
++static struct psi_group psi_system = {
++	.pcpu = &system_group_pcpu,
++};
++
++static void psi_update_work(struct work_struct *work);
++
++static void group_init(struct psi_group *group)
++{
++	int cpu;
++
++	for_each_possible_cpu(cpu)
++		seqcount_init(&per_cpu_ptr(group->pcpu, cpu)->seq);
++	group->next_update = sched_clock() + psi_period;
++	INIT_DELAYED_WORK(&group->clock_work, psi_update_work);
++	mutex_init(&group->stat_lock);
++}
++
++void __init psi_init(void)
++{
++	if (!psi_enable) {
++		static_branch_enable(&psi_disabled);
++		return;
++	}
++
++	psi_period = jiffies_to_nsecs(PSI_FREQ);
++	group_init(&psi_system);
++}
++
++static bool test_state(unsigned int *tasks, enum psi_states state)
++{
++	switch (state) {
++	case PSI_IO_SOME:
++		return tasks[NR_IOWAIT];
++	case PSI_IO_FULL:
++		return tasks[NR_IOWAIT] && !tasks[NR_RUNNING];
++	case PSI_MEM_SOME:
++		return tasks[NR_MEMSTALL];
++	case PSI_MEM_FULL:
++		return tasks[NR_MEMSTALL] && !tasks[NR_RUNNING];
++	case PSI_CPU_SOME:
++		return tasks[NR_RUNNING] > 1;
++	case PSI_NONIDLE:
++		return tasks[NR_IOWAIT] || tasks[NR_MEMSTALL] ||
++			tasks[NR_RUNNING];
++	default:
++		return false;
++	}
++}
++
++static void get_recent_times(struct psi_group *group, int cpu, u32 *times)
++{
++	struct psi_group_cpu *groupc = per_cpu_ptr(group->pcpu, cpu);
++	unsigned int tasks[NR_PSI_TASK_COUNTS];
++	u64 now, state_start;
++	unsigned int seq;
++	int s;
++
++	/* Snapshot a coherent view of the CPU state */
++	do {
++		seq = read_seqcount_begin(&groupc->seq);
++		now = cpu_clock(cpu);
++		memcpy(times, groupc->times, sizeof(groupc->times));
++		memcpy(tasks, groupc->tasks, sizeof(groupc->tasks));
++		state_start = groupc->state_start;
++	} while (read_seqcount_retry(&groupc->seq, seq));
++
++	/* Calculate state time deltas against the previous snapshot */
++	for (s = 0; s < NR_PSI_STATES; s++) {
++		u32 delta;
++		/*
++		 * In addition to already concluded states, we also
++		 * incorporate currently active states on the CPU,
++		 * since states may last for many sampling periods.
++		 *
++		 * This way we keep our delta sampling buckets small
++		 * (u32) and our reported pressure close to what's
++		 * actually happening.
++		 */
++		if (test_state(tasks, s))
++			times[s] += now - state_start;
++
++		delta = times[s] - groupc->times_prev[s];
++		groupc->times_prev[s] = times[s];
++
++		times[s] = delta;
++	}
++}
++
++static void calc_avgs(unsigned long avg[3], int missed_periods,
++		      u64 time, u64 period)
++{
++	unsigned long pct;
++
++	/* Fill in zeroes for periods of no activity */
++	if (missed_periods) {
++		avg[0] = psi_calc_load_n(avg[0], EXP_10s, 0, missed_periods);
++		avg[1] = psi_calc_load_n(avg[1], EXP_60s, 0, missed_periods);
++		avg[2] = psi_calc_load_n(avg[2], EXP_300s, 0, missed_periods);
++	}
++
++	/* Sample the most recent active period */
++	pct = div_u64(time * 100, period);
++	pct *= FIXED_1;
++	avg[0] = psi_calc_load(avg[0], EXP_10s, pct);
++	avg[1] = psi_calc_load(avg[1], EXP_60s, pct);
++	avg[2] = psi_calc_load(avg[2], EXP_300s, pct);
++}
++
++static bool update_stats(struct psi_group *group)
++{
++	u64 deltas[NR_PSI_STATES - 1] = { 0, };
++	unsigned long missed_periods = 0;
++	unsigned long nonidle_total = 0;
++	u64 now, expires, period;
++	int cpu;
++	int s;
++
++	mutex_lock(&group->stat_lock);
++
++	/*
++	 * Collect the per-cpu time buckets and average them into a
++	 * single time sample that is normalized to wallclock time.
++	 *
++	 * For averaging, each CPU is weighted by its non-idle time in
++	 * the sampling period. This eliminates artifacts from uneven
++	 * loading, or even entirely idle CPUs.
++	 */
++	for_each_possible_cpu(cpu) {
++		u32 times[NR_PSI_STATES];
++		u32 nonidle;
++
++		get_recent_times(group, cpu, times);
++
++		nonidle = nsecs_to_jiffies(times[PSI_NONIDLE]);
++		nonidle_total += nonidle;
++
++		for (s = 0; s < PSI_NONIDLE; s++)
++			deltas[s] += (u64)times[s] * nonidle;
++	}
++
++	/*
++	 * Integrate the sample into the running statistics that are
++	 * reported to userspace: the cumulative stall times and the
++	 * decaying averages.
++	 *
++	 * Pressure percentages are sampled at PSI_FREQ. We might be
++	 * called more often when the user polls more frequently than
++	 * that; we might be called less often when there is no task
++	 * activity, thus no data, and clock ticks are sporadic. The
++	 * below handles both.
++	 */
++
++	/* total= */
++	for (s = 0; s < NR_PSI_STATES - 1; s++)
++		group->total[s] += div_u64(deltas[s], max(nonidle_total, 1UL));
++
++	/* avgX= */
++	now = sched_clock();
++	expires = group->next_update;
++	if (now < expires)
++		goto out;
++	if (now - expires > psi_period)
++		missed_periods = div_u64(now - expires, psi_period);
++
++	/*
++	 * The periodic clock tick can get delayed for various
++	 * reasons, especially on loaded systems. To avoid clock
++	 * drift, we schedule the clock in fixed psi_period intervals.
++	 * But the deltas we sample out of the per-cpu buckets above
++	 * are based on the actual time elapsing between clock ticks.
++	 */
++	group->next_update = expires + ((1 + missed_periods) * psi_period);
++	period = now - (group->last_update + (missed_periods * psi_period));
++	group->last_update = now;
++
++	for (s = 0; s < NR_PSI_STATES - 1; s++) {
++		u32 sample;
++
++		sample = group->total[s] - group->total_prev[s];
++		/*
++		 * Due to the lockless sampling of the time buckets,
++		 * recorded time deltas can slip into the next period,
++		 * which under full pressure can result in samples in
++		 * excess of the period length.
++		 *
++		 * We don't want to report non-sensical pressures in
++		 * excess of 100%, nor do we want to drop such events
++		 * on the floor. Instead we punt any overage into the
++		 * future until pressure subsides. By doing this we
++		 * don't underreport the occurring pressure curve, we
++		 * just report it delayed by one period length.
++		 *
++		 * The error isn't cumulative. As soon as another
++		 * delta slips from a period P to P+1, by definition
++		 * it frees up its time T in P.
++		 */
++		if (sample > period)
++			sample = period;
++		group->total_prev[s] += sample;
++		calc_avgs(group->avg[s], missed_periods, sample, period);
++	}
++out:
++	mutex_unlock(&group->stat_lock);
++	return nonidle_total;
++}
++
++static void psi_update_work(struct work_struct *work)
++{
++	struct delayed_work *dwork;
++	struct psi_group *group;
++	bool nonidle;
++
++	dwork = to_delayed_work(work);
++	group = container_of(dwork, struct psi_group, clock_work);
++
++	/*
++	 * If there is task activity, periodically fold the per-cpu
++	 * times and feed samples into the running averages. If things
++	 * are idle and there is no data to process, stop the clock.
++	 * Once restarted, we'll catch up the running averages in one
++	 * go - see calc_avgs() and missed_periods.
++	 */
++
++	nonidle = update_stats(group);
++
++	if (nonidle) {
++		unsigned long delay = 0;
++		u64 now;
++
++		now = sched_clock();
++		if (group->next_update > now)
++			delay = nsecs_to_jiffies(group->next_update - now) + 1;
++		schedule_delayed_work(dwork, delay);
++	}
++}
++
++static void record_times(struct psi_group_cpu *groupc, int cpu,
++			 bool memstall_tick)
++{
++	u32 delta;
++	u64 now;
++
++	now = cpu_clock(cpu);
++	delta = now - groupc->state_start;
++	groupc->state_start = now;
++
++	if (test_state(groupc->tasks, PSI_IO_SOME)) {
++		groupc->times[PSI_IO_SOME] += delta;
++		if (test_state(groupc->tasks, PSI_IO_FULL))
++			groupc->times[PSI_IO_FULL] += delta;
++	}
++
++	if (test_state(groupc->tasks, PSI_MEM_SOME)) {
++		groupc->times[PSI_MEM_SOME] += delta;
++		if (test_state(groupc->tasks, PSI_MEM_FULL))
++			groupc->times[PSI_MEM_FULL] += delta;
++		else if (memstall_tick) {
++			u32 sample;
++			/*
++			 * Since we care about lost potential, a
++			 * memstall is FULL when there are no other
++			 * working tasks, but also when the CPU is
++			 * actively reclaiming and nothing productive
++			 * could run even if it were runnable.
++			 *
++			 * When the timer tick sees a reclaiming CPU,
++			 * regardless of runnable tasks, sample a FULL
++			 * tick (or less if it hasn't been a full tick
++			 * since the last state change).
++			 */
++			sample = min(delta, (u32)jiffies_to_nsecs(1));
++			groupc->times[PSI_MEM_FULL] += sample;
++		}
++	}
++
++	if (test_state(groupc->tasks, PSI_CPU_SOME))
++		groupc->times[PSI_CPU_SOME] += delta;
++
++	if (test_state(groupc->tasks, PSI_NONIDLE))
++		groupc->times[PSI_NONIDLE] += delta;
++}
++
++static void psi_group_change(struct psi_group *group, int cpu,
++			     unsigned int clear, unsigned int set)
++{
++	struct psi_group_cpu *groupc;
++	unsigned int t, m;
++
++	groupc = per_cpu_ptr(group->pcpu, cpu);
++
++	/*
++	 * First we assess the aggregate resource states this CPU's
++	 * tasks have been in since the last change, and account any
++	 * SOME and FULL time these may have resulted in.
++	 *
++	 * Then we update the task counts according to the state
++	 * change requested through the @clear and @set bits.
++	 */
++	write_seqcount_begin(&groupc->seq);
++
++	record_times(groupc, cpu, false);
++
++	for (t = 0, m = clear; m; m &= ~(1 << t), t++) {
++		if (!(m & (1 << t)))
++			continue;
++		if (groupc->tasks[t] == 0 && !psi_bug) {
++			printk_deferred(KERN_ERR "psi: task underflow! cpu=%d t=%d tasks=[%u %u %u] clear=%x set=%x\n",
++					cpu, t, groupc->tasks[0],
++					groupc->tasks[1], groupc->tasks[2],
++					clear, set);
++			psi_bug = 1;
++		}
++		groupc->tasks[t]--;
++	}
++
++	for (t = 0; set; set &= ~(1 << t), t++)
++		if (set & (1 << t))
++			groupc->tasks[t]++;
++
++	write_seqcount_end(&groupc->seq);
++
++	if (!delayed_work_pending(&group->clock_work))
++		schedule_delayed_work(&group->clock_work, PSI_FREQ);
++}
++
++static struct psi_group *iterate_groups(struct task_struct *task, void **iter)
++{
++#ifdef CONFIG_CGROUPS
++	struct cgroup *cgroup = NULL;
++
++	if (!*iter)
++		cgroup = task->cgroups->dfl_cgrp;
++	else if (*iter == &psi_system)
++		return NULL;
++	else
++		cgroup = cgroup_parent(*iter);
++
++	if (cgroup && cgroup_parent(cgroup)) {
++		*iter = cgroup;
++		return cgroup_psi(cgroup);
++	}
++#else
++	if (*iter)
++		return NULL;
++#endif
++	*iter = &psi_system;
++	return &psi_system;
++}
++
++void psi_task_change(struct task_struct *task, int clear, int set)
++{
++	int cpu = task_cpu(task);
++	struct psi_group *group;
++	void *iter = NULL;
++
++	if (!task->pid)
++		return;
++
++	if (((task->psi_flags & set) ||
++	     (task->psi_flags & clear) != clear) &&
++	    !psi_bug) {
++		printk_deferred(KERN_ERR "psi: inconsistent task state! task=%d:%s cpu=%d psi_flags=%x clear=%x set=%x\n",
++				task->pid, task->comm, cpu,
++				task->psi_flags, clear, set);
++		psi_bug = 1;
++	}
++
++	task->psi_flags &= ~clear;
++	task->psi_flags |= set;
++
++	while ((group = iterate_groups(task, &iter)))
++		psi_group_change(group, cpu, clear, set);
++}
++
++void psi_memstall_tick(struct task_struct *task, int cpu)
++{
++	struct psi_group *group;
++	void *iter = NULL;
++
++	while ((group = iterate_groups(task, &iter))) {
++		struct psi_group_cpu *groupc;
++
++		groupc = per_cpu_ptr(group->pcpu, cpu);
++		write_seqcount_begin(&groupc->seq);
++		record_times(groupc, cpu, true);
++		write_seqcount_end(&groupc->seq);
++	}
++}
++
++/**
++ * psi_memstall_enter - mark the beginning of a memory stall section
++ * @flags: flags to handle nested sections
++ *
++ * Marks the calling task as being stalled due to a lack of memory,
++ * such as waiting for a refault or performing reclaim.
++ */
++static struct rq *psi_this_rq_lock_irq(void)
++{
++	struct rq *rq = this_rq();
++
++	local_irq_disable();
++	raw_spin_lock(&rq->lock);
++	return rq;
++}
++
++static void psi_rq_unlock_irq(struct rq *rq)
++{
++	raw_spin_unlock(&rq->lock);
++	local_irq_enable();
++}
++
++void psi_memstall_enter(unsigned long *flags)
++{
++	struct rq *rq;
++
++	if (static_branch_likely(&psi_disabled))
++		return;
++
++	*flags = current->in_memstall;
++	if (*flags)
++		return;
++	/*
++	 * PF_MEMSTALL setting & accounting needs to be atomic wrt
++	 * changes to the task's scheduling state, otherwise we can
++	 * race with CPU migration.
++	 */
++	rq = psi_this_rq_lock_irq();
++
++	current->in_memstall = 1;
++	psi_task_change(current, 0, TSK_MEMSTALL);
++
++	psi_rq_unlock_irq(rq);
++}
++
++/**
++ * psi_memstall_leave - mark the end of an memory stall section
++ * @flags: flags to handle nested memdelay sections
++ *
++ * Marks the calling task as no longer stalled due to lack of memory.
++ */
++void psi_memstall_leave(unsigned long *flags)
++{
++	struct rq *rq;
++
++	if (static_branch_likely(&psi_disabled))
++		return;
++
++	if (*flags)
++		return;
++	/*
++	 * PF_MEMSTALL clearing & accounting needs to be atomic wrt
++	 * changes to the task's scheduling state, otherwise we could
++	 * race with CPU migration.
++	 */
++	rq = psi_this_rq_lock_irq();
++
++	current->in_memstall = 0;
++	psi_task_change(current, TSK_MEMSTALL, 0);
++
++	psi_rq_unlock_irq(rq);
++}
++
++#ifdef CONFIG_CGROUPS
++int psi_cgroup_alloc(struct cgroup *cgroup)
++{
++	if (static_branch_likely(&psi_disabled))
++		return 0;
++
++	cgroup->psi.pcpu = alloc_percpu(struct psi_group_cpu);
++	if (!cgroup->psi.pcpu)
++		return -ENOMEM;
++	group_init(&cgroup->psi);
++	return 0;
++}
++
++void psi_cgroup_free(struct cgroup *cgroup)
++{
++	if (static_branch_likely(&psi_disabled))
++		return;
++
++	cancel_delayed_work_sync(&cgroup->psi.clock_work);
++	free_percpu(cgroup->psi.pcpu);
++}
++
++/**
++ * cgroup_move_task - move task to a different cgroup
++ * @task: the task
++ * @to: the target css_set
++ *
++ * Move task to a new cgroup and safely migrate its associated stall
++ * state between the different groups.
++ *
++ * This function acquires the task's rq lock to lock out concurrent
++ * changes to the task's scheduling state and - in case the task is
++ * running - concurrent changes to its stall state.
++ */
++void cgroup_move_task(struct task_struct *task, struct css_set *to)
++{
++	unsigned int task_flags = 0;
++	struct rq_flags rf;
++	struct rq *rq;
++
++	if (static_branch_likely(&psi_disabled)) {
++		/*
++		 * Lame to do this here, but the scheduler cannot be locked
++		 * from the outside, so we move cgroups from inside sched/.
++		 */
++		rcu_assign_pointer(task->cgroups, to);
++		return;
++	}
++
++	rq = task_rq_lock(task, &rf);
++
++	if (task_on_rq_queued(task))
++		task_flags = TSK_RUNNING;
++	else if (task->in_iowait)
++		task_flags = TSK_IOWAIT;
++
++	if (task->flags & PF_MEMSTALL)
++		task_flags |= TSK_MEMSTALL;
++
++	if (task_flags)
++		psi_task_change(task, task_flags, 0);
++
++	/* See comment above */
++	rcu_assign_pointer(task->cgroups, to);
++
++	if (task_flags)
++		psi_task_change(task, 0, task_flags);
++
++	task_rq_unlock(rq, task, &rf);
++}
++#endif /* CONFIG_CGROUPS */
++
++int psi_show(struct seq_file *m, struct psi_group *group, enum psi_res res)
++{
++	int full;
++
++	if (static_branch_likely(&psi_disabled))
++		return -EOPNOTSUPP;
++
++	update_stats(group);
++
++	for (full = 0; full < 2 - (res == PSI_CPU); full++) {
++		unsigned long avg[3];
++		u64 total;
++		int w;
++
++		for (w = 0; w < 3; w++)
++			avg[w] = group->avg[res * 2 + full][w];
++		total = div_u64(group->total[res * 2 + full], NSEC_PER_USEC);
++
++		seq_printf(m, "%s avg10=%lu.%02lu avg60=%lu.%02lu avg300=%lu.%02lu total=%llu\n",
++			   full ? "full" : "some",
++			   LOAD_INT(avg[0]), LOAD_FRAC(avg[0]),
++			   LOAD_INT(avg[1]), LOAD_FRAC(avg[1]),
++			   LOAD_INT(avg[2]), LOAD_FRAC(avg[2]),
++			   total);
++	}
++
++	return 0;
++}
++
++static int psi_io_show(struct seq_file *m, void *v)
++{
++	return psi_show(m, &psi_system, PSI_IO);
++}
++
++static int psi_memory_show(struct seq_file *m, void *v)
++{
++	return psi_show(m, &psi_system, PSI_MEM);
++}
++
++static int psi_cpu_show(struct seq_file *m, void *v)
++{
++	return psi_show(m, &psi_system, PSI_CPU);
++}
++
++static int psi_io_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, psi_io_show, NULL);
++}
++
++static int psi_memory_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, psi_memory_show, NULL);
++}
++
++static int psi_cpu_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, psi_cpu_show, NULL);
++}
++
++static const struct file_operations psi_io_fops = {
++	.open           = psi_io_open,
++	.read           = seq_read,
++	.llseek         = seq_lseek,
++	.release        = single_release,
++};
++
++static const struct file_operations psi_memory_fops = {
++	.open           = psi_memory_open,
++	.read           = seq_read,
++	.llseek         = seq_lseek,
++	.release        = single_release,
++};
++
++static const struct file_operations psi_cpu_fops = {
++	.open           = psi_cpu_open,
++	.read           = seq_read,
++	.llseek         = seq_lseek,
++	.release        = single_release,
++};
++
++static int __init psi_proc_init(void)
++{
++	proc_mkdir("pressure", NULL);
++	proc_create("pressure/io", 0, NULL, &psi_io_fops);
++	proc_create("pressure/memory", 0, NULL, &psi_memory_fops);
++	proc_create("pressure/cpu", 0, NULL, &psi_cpu_fops);
++	return 0;
++}
++module_init(psi_proc_init);
+diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
+index 3e91b914..88d3c374 100755
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -986,7 +986,6 @@ static inline void sched_ttwu_pending(void) { }
+ 
+ #endif
+ 
+-#include "stats.h"
+ #include "auto_group.h"
+ 
+ #ifdef CONFIG_CGROUP_SCHED
+@@ -1646,6 +1645,10 @@ task_rq_unlock(struct rq *rq, struct task_struct *p, unsigned long *flags)
+ 	raw_spin_unlock_irqrestore(&p->pi_lock, *flags);
+ }
+ 
++
++#include <linux/psi.h>
++#include "stats.h"
++
+ extern struct rq *lock_rq_of(struct task_struct *p, unsigned long *flags);
+ extern void unlock_rq_of(struct rq *rq, struct task_struct *p, unsigned long *flags);
+ 
+diff --git a/kernel/sched/stats.h b/kernel/sched/stats.h
+index b0fbc763..1097f5b9 100755
+--- a/kernel/sched/stats.h
++++ b/kernel/sched/stats.h
+@@ -260,3 +260,88 @@ static inline void account_group_exec_runtime(struct task_struct *tsk,
+ 
+ 	atomic64_add(ns, &cputimer->cputime_atomic.sum_exec_runtime);
+ }
++
++#ifdef CONFIG_PSI
++/*
++ * PSI tracks state that persists across sleeps, such as iowaits and
++ * memory stalls. As a result, it has to distinguish between sleeps,
++ * where a task's runnable state changes, and requeues, where a task
++ * and its state are being moved between CPUs and runqueues.
++ */
++static inline void psi_enqueue(struct task_struct *p, bool wakeup)
++{
++	int clear = 0, set = TSK_RUNNING;
++
++	if (static_branch_likely(&psi_disabled))
++		return;
++
++	if (!wakeup || p->sched_psi_wake_requeue) {
++		if (p->in_memstall)
++			set |= TSK_MEMSTALL;
++		if (p->sched_psi_wake_requeue)
++			p->sched_psi_wake_requeue = 0;
++	} else {
++		if (p->in_iowait)
++			clear |= TSK_IOWAIT;
++	}
++
++	psi_task_change(p, clear, set);
++}
++
++static inline void psi_dequeue(struct task_struct *p, bool sleep)
++{
++	int clear = TSK_RUNNING, set = 0;
++
++	if (static_branch_likely(&psi_disabled))
++		return;
++
++	if (!sleep) {
++		if (p->in_memstall)
++			clear |= TSK_MEMSTALL;
++	} else {
++		if (p->in_iowait)
++			set |= TSK_IOWAIT;
++	}
++
++	psi_task_change(p, clear, set);
++}
++
++static inline void psi_ttwu_dequeue(struct task_struct *p)
++{
++	if (static_branch_likely(&psi_disabled))
++		return;
++	/*
++	 * Is the task being migrated during a wakeup? Make sure to
++	 * deregister its sleep-persistent psi states from the old
++	 * queue, and let psi_enqueue() know it has to requeue.
++	 */
++	if (unlikely(p->in_iowait || p->in_memstall)) {
++		struct rq *rq;
++		int clear = 0;
++
++		if (p->in_iowait)
++			clear |= TSK_IOWAIT;
++		if (p->in_memstall)
++			clear |= TSK_MEMSTALL;
++
++		rq = __task_rq_lock(p);
++		psi_task_change(p, clear, 0);
++		p->sched_psi_wake_requeue = 1;
++		__task_rq_unlock(rq);
++	}
++}
++
++static inline void psi_task_tick(struct rq *rq)
++{
++	if (static_branch_likely(&psi_disabled))
++		return;
++
++	if (unlikely(rq->curr->in_memstall))
++		psi_memstall_tick(rq->curr, cpu_of(rq));
++}
++#else /* CONFIG_PSI */
++static inline void psi_enqueue(struct task_struct *p, bool wakeup) {}
++static inline void psi_dequeue(struct task_struct *p, bool sleep) {}
++static inline void psi_ttwu_dequeue(struct task_struct *p) {}
++static inline void psi_task_tick(struct rq *rq) {}
++#endif /* CONFIG_PSI */
+diff --git a/kernel/workqueue.c b/kernel/workqueue.c
+index d577810f..6c094955 100755
+--- a/kernel/workqueue.c
++++ b/kernel/workqueue.c
+@@ -950,6 +950,21 @@ void wq_worker_sleeping(struct task_struct *task)
+ 	}
+ }
+ 
++
++/**
++ * wq_worker_last_func - retrieve worker's last work function
++ * @task: Task to retrieve last work function of.
++ *
++ * Determine the last function a worker executed. This is called
++ * from the scheduler to get a worker's last known identity.
++ */
++work_func_t wq_worker_last_func(struct task_struct *task)
++{
++	struct worker *worker = kthread_data(task);
++
++	return worker->last_func;
++}
++
+ /**
+  * worker_set_flags - set worker flags and adjust nr_running accordingly
+  * @worker: self
+@@ -2172,6 +2187,7 @@ __acquires(&pool->lock)
+ 
+ 	/* we're done with it, release */
+ 	hash_del(&worker->hentry);
++	worker->last_func = worker->current_func;
+ 	worker->current_work = NULL;
+ 	worker->current_func = NULL;
+ 	worker->current_pwq = NULL;
+diff --git a/kernel/workqueue_internal.h b/kernel/workqueue_internal.h
+index 42d1e397..7ab1b4da 100755
+--- a/kernel/workqueue_internal.h
++++ b/kernel/workqueue_internal.h
+@@ -29,6 +29,7 @@ struct worker {
+ 
+ 	struct work_struct	*current_work;	/* L: work being processed */
+ 	work_func_t		current_func;	/* L: current_work's fn */
++	work_func_t		last_func;	/* L: last work's fn */
+ 	struct pool_workqueue	*current_pwq; /* L: current_work's pwq */
+ 	bool			desc_valid;	/* ->desc is valid */
+ 	struct list_head	scheduled;	/* L: scheduled works */
+@@ -72,5 +73,6 @@ static inline struct worker *current_wq_worker(void)
+  */
+ void wq_worker_running(struct task_struct *task);
+ void wq_worker_sleeping(struct task_struct *task);
++work_func_t wq_worker_last_func(struct task_struct *task);
+ 
+ #endif /* _KERNEL_WORKQUEUE_INTERNAL_H */
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index b9f0984b..b8df1c01 100755
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -54,6 +54,7 @@
+ #include <linux/debugobjects.h>
+ #include <linux/kmemleak.h>
+ #include <linux/compaction.h>
++#include <linux/psi.h>
+ #include <trace/events/kmem.h>
+ #include <linux/prefetch.h>
+ #include <linux/mm_inline.h>
+@@ -2920,14 +2921,17 @@ __alloc_pages_direct_compact(gfp_t gfp_mask, unsigned int order,
+ {
+ 	unsigned long compact_result;
+ 	struct page *page;
++	unsigned long pflags;
+ 
+ 	if (!order)
+ 		return NULL;
+ 
++	psi_memstall_enter(&pflags);
+ 	current->flags |= PF_MEMALLOC;
+ 	compact_result = try_to_compact_pages(gfp_mask, order, alloc_flags, ac,
+ 						mode, contended_compaction);
+ 	current->flags &= ~PF_MEMALLOC;
++	psi_memstall_leave(&pflags);
+ 
+ 	switch (compact_result) {
+ 	case COMPACT_DEFERRED:
+@@ -2984,12 +2988,14 @@ __perform_reclaim(gfp_t gfp_mask, unsigned int order,
+ 					const struct alloc_context *ac)
+ {
+ 	struct reclaim_state reclaim_state;
++	unsigned long pflags;
+ 	int progress;
+ 
+ 	cond_resched();
+ 
+ 	/* We now go into synchronous reclaim */
+ 	cpuset_memory_pressure_bump();
++	psi_memstall_enter(&pflags);
+ 	current->flags |= PF_MEMALLOC;
+ 	lockdep_set_current_reclaim_state(gfp_mask);
+ 	reclaim_state.reclaimed_slab = 0;
+@@ -3001,6 +3007,7 @@ __perform_reclaim(gfp_t gfp_mask, unsigned int order,
+ 	current->reclaim_state = NULL;
+ 	lockdep_clear_current_reclaim_state();
+ 	current->flags &= ~PF_MEMALLOC;
++	psi_memstall_leave(&pflags);
+ 
+ 	cond_resched();
+ 
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index 99050c8e..77b84b24 100755
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -41,6 +41,7 @@
+ #include <linux/kthread.h>
+ #include <linux/freezer.h>
+ #include <linux/memcontrol.h>
++#include <linux/psi.h>
+ #include <linux/delayacct.h>
+ #include <linux/sysctl.h>
+ #include <linux/oom.h>
+@@ -3212,6 +3213,7 @@ unsigned long try_to_free_mem_cgroup_pages(struct mem_cgroup *memcg,
+ 	struct zonelist *zonelist;
+ 	unsigned long nr_reclaimed;
+ 	int nid;
++	unsigned long pflags;
+ 	struct scan_control sc = {
+ 		.nr_to_reclaim = max(nr_pages, SWAP_CLUSTER_MAX),
+ 		.gfp_mask = (gfp_mask & GFP_RECLAIM_MASK) |
+@@ -3238,8 +3240,10 @@ unsigned long try_to_free_mem_cgroup_pages(struct mem_cgroup *memcg,
+ 					    sc.gfp_mask);
+ 
+ 	current->flags |= PF_MEMALLOC;
++	psi_memstall_enter(&pflags);
+ 	nr_reclaimed = do_try_to_free_pages(zonelist, &sc);
+ 	current->flags &= ~PF_MEMALLOC;
++	psi_memstall_leave(&pflags);
+ 
+ 	trace_mm_vmscan_memcg_reclaim_end(nr_reclaimed);
+ 
+@@ -3483,6 +3487,10 @@ static unsigned long balance_pgdat(pg_data_t *pgdat, int order,
+ 		.may_swap = 1,
+ 		.swappiness = vm_swappiness,
+ 	};
++	unsigned long pflags;
++
++	psi_memstall_enter(&pflags);
++
+ 	count_vm_event(PAGEOUTRUN);
+ 
+ 	do {
+@@ -3653,6 +3661,8 @@ out:
+ 	 * if another caller entered the allocator slow path while kswapd
+ 	 * was awake, order will remain at the higher level
+ 	 */
++	psi_memstall_leave(&pflags);
++
+ 	*classzone_idx = end_zone;
+ 	return order;
+ }
+-- 
+2.47.3
+

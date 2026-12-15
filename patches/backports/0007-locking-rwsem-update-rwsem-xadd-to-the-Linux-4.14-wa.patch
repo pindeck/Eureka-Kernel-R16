@@ -1,0 +1,672 @@
+From 956379ef229883b5abbc5cdc9c5f279b95143c38 Mon Sep 17 00:00:00 2001
+From: Eureka Dev <dev@eureka.local>
+Date: Tue, 15 Dec 2026 08:05:34 +0000
+Subject: [PATCH 7/9] locking/rwsem: update rwsem-xadd to the Linux 4.14 wake_q
+ implementation
+
+Replace the 4.4 rwsem wakeup logic with the 4.14 wake_q-based
+__rwsem_mark_wake() (Waiman Long's batched wakeup rewrite). Readers
+are now woken in one batch without re-acquiring wait_lock for each,
+and writer handoffs are handled more fairly; this matters for mmap_sem
+contention (binder, sqlite, page faults) on this device.
+
+- kernel/locking/{rwsem.c, rwsem.h, rwsem-xadd.c} from 4.14, with
+  4.4 compat: split sched/signal|rt|wake_q|debug.h includes collapsed
+  into linux/sched.h, DEFINE_WAKE_Q->WAKE_Q, wake_up_q->__wake_up_q,
+  local vcpu_is_preempted/rt_task/wake_q_init helpers
+- include/linux/rwsem.h: add down_write_killable +
+  rwsem_down_read_failed_killable declarations (4.14 API), keeping the
+  tree's PREEMPT_RT wrappers
+- include/linux/atomic.h: atomic_long_fetch_add shim
+- lockdep: LOCK_CONTENDED_RETURN macro, lock_downgrade() decl/stub
+  (simplified in-tree implementation for PROVE_LOCKING builds since
+  the 4.4 lockdep lacks find_held_lock/reacquire_held_locks)
+
+The optimistic-spinning osq machinery was already present (Samsung
+backport), so this is the missing modern half.
+
+Compile-verified: full kernel/ mm/ fs/ ipc/ lib/ security/
+arch/arm64/kernel/ net/ build clean (1242 objects; only pre-existing
+gcc-13 warnings).
+---
+ include/linux/atomic.h      |   4 +
+ include/linux/lockdep.h     |  15 +++
+ include/linux/rwsem.h       |   2 +
+ kernel/locking/lockdep.c    |  31 ++++++
+ kernel/locking/rwsem-xadd.c | 197 ++++++++++++++++++++++--------------
+ kernel/locking/rwsem.c      |  42 +++++++-
+ kernel/locking/rwsem.h      |  15 +--
+ 7 files changed, 220 insertions(+), 86 deletions(-)
+
+diff --git a/include/linux/atomic.h b/include/linux/atomic.h
+index 071b91d5..93040b06 100755
+--- a/include/linux/atomic.h
++++ b/include/linux/atomic.h
+@@ -576,6 +576,10 @@ static inline int atomic_dec_if_positive(atomic_t *v)
+ #define atomic_cond_read_relaxed(v, c)	smp_cond_load_relaxed(&(v)->counter, (c))
+ #endif
+ 
++#ifndef atomic_long_fetch_add
++#define atomic_long_fetch_add(i, v)	(atomic_long_add_return(i, v) - (i))
++#endif
++
+ #ifndef atomic_fetch_or
+ /* 4.4 lacks atomic_fetch_or(); provide the cmpxchg-loop fallback
+  * (arm64 4.4 cmpxchg is fully ordered, so this is SC-safe). */
+diff --git a/include/linux/lockdep.h b/include/linux/lockdep.h
+index a54f66ff..2c7a46ab 100755
+--- a/include/linux/lockdep.h
++++ b/include/linux/lockdep.h
+@@ -277,6 +277,8 @@ extern void lockdep_on(void);
+  * to lockdep:
+  */
+ 
++extern void lock_downgrade(struct lockdep_map *lock, unsigned long ip);
++
+ extern void lockdep_init_map(struct lockdep_map *lock, const char *name,
+ 			     struct lock_class_key *key, int subclass);
+ 
+@@ -396,6 +398,7 @@ static inline void lockdep_on(void)
+ # define lock_acquire(l, s, t, r, c, n, i)	do { } while (0)
+ # define lock_release(l, n, i)			do { } while (0)
+ # define lock_set_class(l, n, k, s, i)		do { } while (0)
++# define lock_downgrade(l, i)		do { } while (0)
+ # define lock_set_subclass(l, s, i)		do { } while (0)
+ # define lockdep_set_current_reclaim_state(g)	do { } while (0)
+ # define lockdep_clear_current_reclaim_state()	do { } while (0)
+@@ -463,6 +466,18 @@ do {								\
+ 
+ #define LOCK_CONTENDED(_lock, try, lock) \
+ 	lock(_lock)
++#define LOCK_CONTENDED_RETURN(_lock, try, lock) \
++({ \
++	int ____err = 0; \
++	if (!try(_lock)) { \
++		lock_contended(&(_lock)->dep_map, _RET_IP_); \
++		____err = lock(_lock); \
++	} \
++	if (!____err) \
++		lock_acquired(&(_lock)->dep_map, _RET_IP_); \
++	____err; \
++})
++
+ 
+ #endif /* CONFIG_LOCK_STAT */
+ 
+diff --git a/include/linux/rwsem.h b/include/linux/rwsem.h
+index 7b3bde34..eebedb23 100755
+--- a/include/linux/rwsem.h
++++ b/include/linux/rwsem.h
+@@ -48,6 +48,7 @@ struct rw_semaphore {
+ };
+ 
+ extern struct rw_semaphore *rwsem_down_read_failed(struct rw_semaphore *sem);
++extern struct rw_semaphore *rwsem_down_read_failed_killable(struct rw_semaphore *sem);
+ extern struct rw_semaphore *rwsem_down_write_failed(struct rw_semaphore *sem);
+ extern struct rw_semaphore *rwsem_down_write_failed_killable(struct rw_semaphore *sem);
+ extern struct rw_semaphore *rwsem_wake(struct rw_semaphore *);
+@@ -124,6 +125,7 @@ extern int down_read_trylock(struct rw_semaphore *sem);
+  * lock for writing
+  */
+ extern void down_write(struct rw_semaphore *sem);
++extern int __must_check down_write_killable(struct rw_semaphore *sem);
+ 
+ /*
+  * trylock for writing -- returns 1 if successful, 0 if contention
+diff --git a/kernel/locking/lockdep.c b/kernel/locking/lockdep.c
+index 09e39db7..56ffb8f1 100755
+--- a/kernel/locking/lockdep.c
++++ b/kernel/locking/lockdep.c
+@@ -3320,6 +3320,37 @@ static int match_held_lock(struct held_lock *hlock, struct lockdep_map *lock)
+ 	return 0;
+ }
+ 
++/*
++ * Simplified lock_downgrade() (upstream 4.14); the 4.4 lockdep
++ * internals do not have find_held_lock()/reacquire_held_locks(),
++ * so just switch the read flag in place.
++ */
++void lock_downgrade(struct lockdep_map *lock, unsigned long ip)
++{
++	struct task_struct *curr = current;
++	unsigned long flags;
++	int i;
++
++	if (unlikely(current->lockdep_recursion))
++		return;
++
++	raw_local_irq_save(flags);
++	current->lockdep_recursion = 1;
++	for (i = 0; i < curr->lockdep_depth; i++) {
++		struct held_lock *hlock = curr->held_locks + i;
++
++		if (hlock->instance == lock) {
++			WARN(hlock->read, "downgrading a read lock");
++			hlock->read = 1;
++			hlock->acquire_ip = ip;
++			break;
++		}
++	}
++	current->lockdep_recursion = 0;
++	raw_local_irq_restore(flags);
++}
++EXPORT_SYMBOL(lock_downgrade);
++
+ static int
+ __lock_set_class(struct lockdep_map *lock, const char *name,
+ 		 struct lock_class_key *key, unsigned int subclass,
+diff --git a/kernel/locking/rwsem-xadd.c b/kernel/locking/rwsem-xadd.c
+index 1d02b4bd..1aa7a183 100755
+--- a/kernel/locking/rwsem-xadd.c
++++ b/kernel/locking/rwsem-xadd.c
+@@ -1,3 +1,4 @@
++// SPDX-License-Identifier: GPL-2.0
+ /* rwsem.c: R/W semaphores: contention handling functions
+  *
+  * Written by David Howells (dhowells@redhat.com).
+@@ -10,14 +11,33 @@
+  * and Davidlohr Bueso <davidlohr@hp.com>. Based on mutexes.
+  */
+ #include <linux/rwsem.h>
+-#include <linux/sched.h>
+ #include <linux/init.h>
+ #include <linux/export.h>
+-#include <linux/sched/rt.h>
++#include <linux/sched.h>
+ #include <linux/osq_lock.h>
+ 
+ #include "rwsem.h"
+ 
++/* 4.4 compat helpers */
++#ifndef vcpu_is_preempted
++#define vcpu_is_preempted(cpu)	false
++#endif
++#ifndef rt_task
++static inline int rt_task(struct task_struct *p)
++{
++	return p->prio < MAX_RT_PRIO;
++}
++#endif
++#ifndef wake_q_init
++static inline void wake_q_init(struct wake_q_head *q)
++{
++	q->first = WAKE_Q_TAIL;
++	q->lastp = &q->first;
++	q->count = 0;
++}
++#endif
++
++
+ /*
+  * Guide to the rw_semaphore's count field for common values.
+  * (32-bit case illustrated, similar for 64-bit)
+@@ -121,16 +141,19 @@ enum rwsem_wake_type {
+  * - woken process blocks are discarded from the list after having task zeroed
+  * - writers are only marked woken if downgrading is false
+  */
+-static struct rw_semaphore *
+-__rwsem_mark_wake(struct rw_semaphore *sem,
+-		  enum rwsem_wake_type wake_type, struct wake_q_head *wake_q)
++static void __rwsem_mark_wake(struct rw_semaphore *sem,
++			      enum rwsem_wake_type wake_type,
++			      struct wake_q_head *wake_q)
+ {
+-	struct rwsem_waiter *waiter;
+-	struct task_struct *tsk;
+-	struct list_head *next;
+-	long oldcount, woken, loop, adjustment;
++	struct rwsem_waiter *waiter, *tmp;
++	long oldcount, woken = 0, adjustment = 0;
++
++	/*
++	 * Take a peek at the queue head waiter such that we can determine
++	 * the wakeup(s) to perform.
++	 */
++	waiter = list_first_entry(&sem->wait_list, struct rwsem_waiter, list);
+ 
+-	waiter = list_entry(sem->wait_list.next, struct rwsem_waiter, list);
+ 	if (waiter->type == RWSEM_WAITING_FOR_WRITE) {
+ 		if (wake_type == RWSEM_WAKE_ANY) {
+ 			/*
+@@ -142,19 +165,19 @@ __rwsem_mark_wake(struct rw_semaphore *sem,
+ 			 */
+ 			wake_q_add(wake_q, waiter->task);
+ 		}
+-		goto out;
++
++		return;
+ 	}
+ 
+-	/* Writers might steal the lock before we grant it to the next reader.
++	/*
++	 * Writers might steal the lock before we grant it to the next reader.
+ 	 * We prefer to do the first reader grant before counting readers
+ 	 * so we can bail out early if a writer stole the lock.
+ 	 */
+-	adjustment = 0;
+ 	if (wake_type != RWSEM_WAKE_READ_OWNED) {
+ 		adjustment = RWSEM_ACTIVE_READ_BIAS;
+  try_reader_grant:
+-		oldcount = atomic_long_add_return(adjustment, &sem->count) - adjustment;
+-
++		oldcount = atomic_long_fetch_add(adjustment, &sem->count);
+ 		if (unlikely(oldcount < RWSEM_WAITING_BIAS)) {
+ 			/*
+ 			 * If the count is still less than RWSEM_WAITING_BIAS
+@@ -164,7 +187,8 @@ __rwsem_mark_wake(struct rw_semaphore *sem,
+ 			 */
+ 			if (atomic_long_add_return(-adjustment, &sem->count) <
+ 			    RWSEM_WAITING_BIAS)
+-				goto out;
++				return;
++
+ 			/* Last active locker left. Retry waking readers. */
+ 			goto try_reader_grant;
+ 		}
+@@ -176,38 +200,23 @@ __rwsem_mark_wake(struct rw_semaphore *sem,
+ 		rwsem_set_reader_owned(sem);
+ 	}
+ 
+-	/* Grant an infinite number of read locks to the readers at the front
+-	 * of the queue.  Note we increment the 'active part' of the count by
+-	 * the number of readers before waking any processes up.
++	/*
++	 * Grant an infinite number of read locks to the readers at the front
++	 * of the queue. We know that woken will be at least 1 as we accounted
++	 * for above. Note we increment the 'active part' of the count by the
++	 * number of readers before waking any processes up.
+ 	 */
+-	woken = 0;
+-	do {
+-		woken++;
++	list_for_each_entry_safe(waiter, tmp, &sem->wait_list, list) {
++		struct task_struct *tsk;
+ 
+-		if (waiter->list.next == &sem->wait_list)
++		if (waiter->type == RWSEM_WAITING_FOR_WRITE)
+ 			break;
+ 
+-		waiter = list_entry(waiter->list.next,
+-					struct rwsem_waiter, list);
+-
+-	} while (waiter->type != RWSEM_WAITING_FOR_WRITE);
+-
+-	adjustment = woken * RWSEM_ACTIVE_READ_BIAS - adjustment;
+-	if (waiter->type != RWSEM_WAITING_FOR_WRITE)
+-		/* hit end of list above */
+-		adjustment -= RWSEM_WAITING_BIAS;
+-
+-	if (adjustment)
+-		atomic_long_add(adjustment, &sem->count);
+-
+-	next = sem->wait_list.next;
+-	loop = woken;
+-	do {
+-		waiter = list_entry(next, struct rwsem_waiter, list);
+-		next = waiter->list.next;
++		woken++;
+ 		tsk = waiter->task;
+ 
+ 		wake_q_add(wake_q, tsk);
++		list_del(&waiter->list);
+ 		/*
+ 		 * Ensure that the last operation is setting the reader
+ 		 * waiter to nil such that rwsem_down_read_failed() cannot
+@@ -215,28 +224,29 @@ __rwsem_mark_wake(struct rw_semaphore *sem,
+ 		 * to the task to wakeup.
+ 		 */
+ 		smp_store_release(&waiter->task, NULL);
+-	} while (--loop);
++	}
+ 
+-	sem->wait_list.next = next;
+-	next->prev = &sem->wait_list;
++	adjustment = woken * RWSEM_ACTIVE_READ_BIAS - adjustment;
++	if (list_empty(&sem->wait_list)) {
++		/* hit end of list above */
++		adjustment -= RWSEM_WAITING_BIAS;
++	}
+ 
+- out:
+-	return sem;
++	if (adjustment)
++		atomic_long_add(adjustment, &sem->count);
+ }
+ 
+ /*
+  * Wait for the read lock to be granted
+  */
+-__visible
+-struct rw_semaphore __sched *rwsem_down_read_failed(struct rw_semaphore *sem)
++static inline struct rw_semaphore __sched *
++__rwsem_down_read_failed_common(struct rw_semaphore *sem, int state)
+ {
+ 	long count, adjustment = -RWSEM_ACTIVE_READ_BIAS;
+ 	struct rwsem_waiter waiter;
+-	struct task_struct *tsk = current;
+ 	WAKE_Q(wake_q);
+ 
+-	/* set up my own style of waitqueue */
+-	waiter.task = tsk;
++	waiter.task = current;
+ 	waiter.type = RWSEM_WAITING_FOR_READ;
+ 
+ 	raw_spin_lock_irq(&sem->wait_lock);
+@@ -247,7 +257,8 @@ struct rw_semaphore __sched *rwsem_down_read_failed(struct rw_semaphore *sem)
+ 	/* we're now waiting on the lock, but no longer actively locking */
+ 	count = atomic_long_add_return(adjustment, &sem->count);
+ 
+-	/* If there are no active locks, wake the front queued process(es).
++	/*
++	 * If there are no active locks, wake the front queued process(es).
+ 	 *
+ 	 * If there are no writers and we are first in the queue,
+ 	 * wake our own waiter to join the existing active readers !
+@@ -255,24 +266,51 @@ struct rw_semaphore __sched *rwsem_down_read_failed(struct rw_semaphore *sem)
+ 	if (count == RWSEM_WAITING_BIAS ||
+ 	    (count > RWSEM_WAITING_BIAS &&
+ 	     adjustment != -RWSEM_ACTIVE_READ_BIAS))
+-		sem = __rwsem_mark_wake(sem, RWSEM_WAKE_ANY, &wake_q);
++		__rwsem_mark_wake(sem, RWSEM_WAKE_ANY, &wake_q);
+ 
+ 	raw_spin_unlock_irq(&sem->wait_lock);
+-	wake_up_q(&wake_q);
++	__wake_up_q(&wake_q, false);
+ 
+ 	/* wait to be given the lock */
+ 	while (true) {
+-		set_task_state(tsk, TASK_UNINTERRUPTIBLE);
++		set_current_state(state);
+ 		if (!waiter.task)
+ 			break;
++		if (signal_pending_state(state, current)) {
++			raw_spin_lock_irq(&sem->wait_lock);
++			if (waiter.task)
++				goto out_nolock;
++			raw_spin_unlock_irq(&sem->wait_lock);
++			break;
++		}
+ 		schedule();
+ 	}
+ 
+-	__set_task_state(tsk, TASK_RUNNING);
++	__set_current_state(TASK_RUNNING);
+ 	return sem;
++out_nolock:
++	list_del(&waiter.list);
++	if (list_empty(&sem->wait_list))
++		atomic_long_add(-RWSEM_WAITING_BIAS, &sem->count);
++	raw_spin_unlock_irq(&sem->wait_lock);
++	__set_current_state(TASK_RUNNING);
++	return ERR_PTR(-EINTR);
++}
++
++__visible struct rw_semaphore * __sched
++rwsem_down_read_failed(struct rw_semaphore *sem)
++{
++	return __rwsem_down_read_failed_common(sem, TASK_UNINTERRUPTIBLE);
+ }
+ EXPORT_SYMBOL(rwsem_down_read_failed);
+ 
++__visible struct rw_semaphore * __sched
++rwsem_down_read_failed_killable(struct rw_semaphore *sem)
++{
++	return __rwsem_down_read_failed_common(sem, TASK_KILLABLE);
++}
++EXPORT_SYMBOL(rwsem_down_read_failed_killable);
++
+ /*
+  * This function must be called with the sem->wait_lock held to prevent
+  * race conditions between checking the rwsem wait list and setting the
+@@ -344,7 +382,11 @@ static inline bool rwsem_can_spin_on_owner(struct rw_semaphore *sem)
+ 		goto done;
+ 	}
+ 
+-	ret = owner->on_cpu;
++	/*
++	 * As lock holder preemption issue, we both skip spinning if task is not
++	 * on cpu or its cpu is preempted
++	 */
++	ret = owner->on_cpu && !vcpu_is_preempted(task_cpu(owner));
+ done:
+ 	rcu_read_unlock();
+ 	return ret;
+@@ -370,20 +412,24 @@ static noinline bool rwsem_spin_on_owner(struct rw_semaphore *sem)
+ 		 */
+ 		barrier();
+ 
+-		/* abort spinning when need_resched or owner is not running */
+-		if (!owner->on_cpu || need_resched()) {
++		/*
++		 * abort spinning when need_resched or owner is not running or
++		 * owner's cpu is preempted.
++		 */
++		if (!owner->on_cpu || need_resched() ||
++				vcpu_is_preempted(task_cpu(owner))) {
+ 			rcu_read_unlock();
+ 			return false;
+ 		}
+ 
+-		cpu_relax_lowlatency();
++		cpu_relax();
+ 	}
+ 	rcu_read_unlock();
+ out:
+ 	/*
+ 	 * If there is a new owner or the owner is not set, we continue
+ 	 * spinning.
+- 	 */
++	 */
+ 	return !rwsem_owner_is_reader(READ_ONCE(sem->owner));
+ }
+ 
+@@ -409,8 +455,8 @@ static bool rwsem_optimistic_spin(struct rw_semaphore *sem)
+ 	 */
+ 	while (rwsem_spin_on_owner(sem)) {
+ 		/*
+-		* Try to acquire the lock
+-		*/
++		 * Try to acquire the lock
++		 */
+ 		if (rwsem_try_write_lock_unqueued(sem)) {
+ 			taken = true;
+ 			break;
+@@ -431,7 +477,7 @@ static bool rwsem_optimistic_spin(struct rw_semaphore *sem)
+ 		 * memory barriers as we'll eventually observe the right
+ 		 * values at the cost of a few extra spins.
+ 		 */
+-		cpu_relax_lowlatency();
++		cpu_relax();
+ 	}
+ 	osq_unlock(&sem->osq);
+ done:
+@@ -503,9 +549,7 @@ __rwsem_down_write_failed_common(struct rw_semaphore *sem, int state)
+ 		 * wake any read locks that were queued ahead of us.
+ 		 */
+ 		if (count > RWSEM_WAITING_BIAS) {
+-			WAKE_Q(wake_q);
+-
+-			sem = __rwsem_mark_wake(sem, RWSEM_WAKE_READERS, &wake_q);
++			__rwsem_mark_wake(sem, RWSEM_WAKE_READERS, &wake_q);
+ 			/*
+ 			 * The wakeup is normally called _after_ the wait_lock
+ 			 * is released, but given that we are proactively waking
+@@ -513,7 +557,12 @@ __rwsem_down_write_failed_common(struct rw_semaphore *sem, int state)
+ 			 * similar to releasing and taking the wait_lock again
+ 			 * for attempting rwsem_try_write_lock().
+ 			 */
+-			wake_up_q(&wake_q);
++			__wake_up_q(&wake_q, false);
++
++			/*
++			 * Reinitialize wake_q after use.
++			 */
++			wake_q_init(&wake_q);
+ 		}
+ 
+ 	} else
+@@ -552,7 +601,7 @@ out_nolock:
+ 	else
+ 		__rwsem_mark_wake(sem, RWSEM_WAKE_ANY, &wake_q);
+ 	raw_spin_unlock_irq(&sem->wait_lock);
+-	wake_up_q(&wake_q);
++	__wake_up_q(&wake_q, false);
+ 
+ 	return ERR_PTR(-EINTR);
+ }
+@@ -641,12 +690,11 @@ struct rw_semaphore *rwsem_wake(struct rw_semaphore *sem)
+ 	raw_spin_lock_irqsave(&sem->wait_lock, flags);
+ locked:
+ 
+-	/* do nothing if list empty */
+ 	if (!list_empty(&sem->wait_list))
+-		sem = __rwsem_mark_wake(sem, RWSEM_WAKE_ANY, &wake_q);
++		__rwsem_mark_wake(sem, RWSEM_WAKE_ANY, &wake_q);
+ 
+ 	raw_spin_unlock_irqrestore(&sem->wait_lock, flags);
+-	wake_up_q(&wake_q);
++	__wake_up_q(&wake_q, false);
+ 
+ 	return sem;
+ }
+@@ -665,12 +713,11 @@ struct rw_semaphore *rwsem_downgrade_wake(struct rw_semaphore *sem)
+ 
+ 	raw_spin_lock_irqsave(&sem->wait_lock, flags);
+ 
+-	/* do nothing if list empty */
+ 	if (!list_empty(&sem->wait_list))
+-		sem = __rwsem_mark_wake(sem, RWSEM_WAKE_READ_OWNED, &wake_q);
++		__rwsem_mark_wake(sem, RWSEM_WAKE_READ_OWNED, &wake_q);
+ 
+ 	raw_spin_unlock_irqrestore(&sem->wait_lock, flags);
+-	wake_up_q(&wake_q);
++	__wake_up_q(&wake_q, false);
+ 
+ 	return sem;
+ }
+diff --git a/kernel/locking/rwsem.c b/kernel/locking/rwsem.c
+index 65ec8794..b5f8b1a3 100755
+--- a/kernel/locking/rwsem.c
++++ b/kernel/locking/rwsem.c
+@@ -1,3 +1,4 @@
++// SPDX-License-Identifier: GPL-2.0
+ /* kernel/rwsem.c: R/W semaphores, public implementation
+  *
+  * Written by David Howells (dhowells@redhat.com).
+@@ -57,6 +58,25 @@ void __sched down_write(struct rw_semaphore *sem)
+ 
+ EXPORT_SYMBOL(down_write);
+ 
++/*
++ * lock for writing
++ */
++int __sched down_write_killable(struct rw_semaphore *sem)
++{
++	might_sleep();
++	rwsem_acquire(&sem->dep_map, 0, 0, _RET_IP_);
++
++	if (LOCK_CONTENDED_RETURN(sem, __down_write_trylock, __down_write_killable)) {
++		rwsem_release(&sem->dep_map, 1, _RET_IP_);
++		return -EINTR;
++	}
++
++	rwsem_set_owner(sem);
++	return 0;
++}
++
++EXPORT_SYMBOL(down_write_killable);
++
+ /*
+  * trylock for writing -- returns 1 if successful, 0 if contention
+  */
+@@ -104,10 +124,8 @@ EXPORT_SYMBOL(up_write);
+  */
+ void downgrade_write(struct rw_semaphore *sem)
+ {
+-	/*
+-	 * lockdep: a downgraded write will live on as a write
+-	 * dependency.
+-	 */
++	lock_downgrade(&sem->dep_map, _RET_IP_);
++
+ 	rwsem_set_reader_owned(sem);
+ 	__downgrade_write(sem);
+ }
+@@ -158,6 +176,22 @@ void down_write_nested(struct rw_semaphore *sem, int subclass)
+ 
+ EXPORT_SYMBOL(down_write_nested);
+ 
++int __sched down_write_killable_nested(struct rw_semaphore *sem, int subclass)
++{
++	might_sleep();
++	rwsem_acquire(&sem->dep_map, subclass, 0, _RET_IP_);
++
++	if (LOCK_CONTENDED_RETURN(sem, __down_write_trylock, __down_write_killable)) {
++		rwsem_release(&sem->dep_map, 1, _RET_IP_);
++		return -EINTR;
++	}
++
++	rwsem_set_owner(sem);
++	return 0;
++}
++
++EXPORT_SYMBOL(down_write_killable_nested);
++
+ void up_read_non_owner(struct rw_semaphore *sem)
+ {
+ 	__up_read(sem);
+diff --git a/kernel/locking/rwsem.h b/kernel/locking/rwsem.h
+index 439a1cea..a883b8f1 100755
+--- a/kernel/locking/rwsem.h
++++ b/kernel/locking/rwsem.h
+@@ -1,3 +1,4 @@
++/* SPDX-License-Identifier: GPL-2.0 */
+ /*
+  * The owner field of the rw_semaphore structure will be set to
+  * RWSEM_READ_OWNED when a reader grabs the lock. A writer will clear
+@@ -16,18 +17,21 @@
+ #define RWSEM_READER_OWNED	((struct task_struct *)1UL)
+ 
+ #ifdef CONFIG_RWSEM_SPIN_ON_OWNER
++/*
++ * All writes to owner are protected by WRITE_ONCE() to make sure that
++ * store tearing can't happen as optimistic spinners may read and use
++ * the owner value concurrently without lock. Read from owner, however,
++ * may not need READ_ONCE() as long as the pointer value is only used
++ * for comparison and isn't being dereferenced.
++ */
+ static inline void rwsem_set_owner(struct rw_semaphore *sem)
+ {
+ 	WRITE_ONCE(sem->owner, current);
+-	smp_wmb();
+-	isb();
+ }
+ 
+ static inline void rwsem_clear_owner(struct rw_semaphore *sem)
+ {
+ 	WRITE_ONCE(sem->owner, NULL);
+-	smp_wmb();
+-	isb();
+ }
+ 
+ static inline void rwsem_set_reader_owned(struct rw_semaphore *sem)
+@@ -39,8 +43,6 @@ static inline void rwsem_set_reader_owned(struct rw_semaphore *sem)
+ 	 */
+ 	if (sem->owner != RWSEM_READER_OWNED)
+ 		WRITE_ONCE(sem->owner, RWSEM_READER_OWNED);
+-		smp_wmb();
+-		isb();
+ }
+ 
+ static inline bool rwsem_owner_is_writer(struct task_struct *owner)
+@@ -52,7 +54,6 @@ static inline bool rwsem_owner_is_reader(struct task_struct *owner)
+ {
+ 	return owner == RWSEM_READER_OWNED;
+ }
+-
+ #else
+ static inline void rwsem_set_owner(struct rw_semaphore *sem)
+ {
+-- 
+2.47.3
+

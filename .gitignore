@@ -1,7 +1,9 @@
 toolchain
 out/*
-kernel_zip/*
-patches/*
+kernel_zip/anykernel/Image
+kernel_zip/anykernel/dtb.img
+kernel_zip/anykernel/dtbo.img
+kernel_zip/aroma/dtb/
 arch/arm64/configs/merge.config
 *.o
 .*.cmd

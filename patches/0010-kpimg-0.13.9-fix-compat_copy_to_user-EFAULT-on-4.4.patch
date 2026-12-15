@@ -1,0 +1,70 @@
+From: Eureka Dev <dev@eureka.local>
+Subject: [PATCH] kpimg 0.13.9: fix compat_copy_to_user EFAULT on 4.4 Samsung trees
+
+--- kernel/patch/ksyms/libs.c	2026-09-24 11:15:57.000000000 +0000
++++ /home/z/my-project/src/eureka-kernel/apatch/KernelPatch/kernel/patch/ksyms/libs.c	2026-12-15 10:25:30.524153557 +0000
+@@ -208,6 +208,10 @@
+ int kfunc_def(bits_to_user)(unsigned long *bits, unsigned int maxbit, unsigned int maxlen, void __user *p,
+                             int compat) = 0;
+ 
++// arm64: the raw extable-guarded copy primitive (arch/arm64/lib/copy_to_user.S),
++// exported as text on every arm64 kernel including 4.4-era Samsung trees.
++unsigned long kfunc_def(__arch_copy_to_user)(void __user *to, const void *from, unsigned long n) = 0;
++
+ static void _linux_lib_seq_buf_sym_match(const char *name, unsigned long addr)
+ {
+     kfunc_match(seq_buf_to_user, name, addr);
+@@ -215,6 +219,7 @@
+     kfunc_match(xt_data_to_user, name, addr);
+     // todo: static function
+     kfunc_match(bits_to_user, name, addr);
++    kfunc_match(__arch_copy_to_user, name, addr);
+ }
+ 
+ // linux/include/kernel.h
+--- kernel/patch/common/utils.c	2026-09-24 11:15:57.000000000 +0000
++++ /home/z/my-project/src/eureka-kernel/apatch/KernelPatch/kernel/patch/common/utils.c	2026-12-15 10:25:38.828196828 +0000
+@@ -28,6 +28,19 @@
+ extern int kfunc_def(bits_to_user)(unsigned long *bits, unsigned int maxbit, unsigned int maxlen, void __user *p,
+                                    int compat);
+ 
++// arm64: raw extable-guarded copy primitive, no access_ok / addr_limit /
++// __uaccess_mask_ptr / hardened-usercopy audit - the only copy that works
++// from the KP syscall-hook context on 2018-backported uaccess stacks
++// (4.4-era Samsung exynos trees) where the evdev bits_to_user inline EFAULTs.
++extern unsigned long kfunc_def(__arch_copy_to_user)(void __user *to, const void *from, unsigned long n);
++
++static inline int compat_arch_copy_to_user(void __user *dst, const void *src, int size)
++{
++    unsigned long res = kfunc(__arch_copy_to_user)(dst, src, size);
++    // returns bytes NOT copied: 0 == success
++    return res == 0 ? size : -14; /* -EFAULT */
++}
++
+ static inline int compat_bits_copy_to_user(void __user *dst, const void *src, int size)
+ {
+     kfunc_direct_call(bits_to_user, (unsigned long *)src, size * sizeof(unsigned long), size, dst, 0);
+@@ -75,7 +88,11 @@
+ {
+     int cplen = 0;
+ 
+-    if (kfunc(xt_data_to_user) && kver > VERSION(6, 7, 0) ) {
++    if (kfunc(__arch_copy_to_user)) {
++        // arm64: the raw primitive works everywhere and audits nothing;
++        // prefer it over the chain
++        cplen = compat_arch_copy_to_user(to, from, n);
++    } else if (kfunc(xt_data_to_user) && kver > VERSION(6, 7, 0) ) {
+         // xt_data_to_user, xt_obj_to_user
+         cplen = compat_xt_data_copy_to_user(to, from, n);
+         if (!cplen) cplen = n;
+--- kernel/Makefile	2026-09-24 11:15:57.000000000 +0000
++++ /home/z/my-project/src/eureka-kernel/apatch/KernelPatch/kernel/Makefile	2026-12-15 10:27:18.519714390 +0000
+@@ -24,6 +24,8 @@
+ X86_OBJCOPY ?= objcopy
+ 
+ CFLAGS += -Wall -fno-builtin -std=gnu11 -nostdinc -mgeneral-regs-only -ffixed-x18
++CFLAGS += -fno-stack-protector
++CFLAGS += -fno-pie -fno-pic
+ CFLAGS += -g
+ 
+ # kpimg-x86 links at 0 and runs from wherever it was injected, and the linker

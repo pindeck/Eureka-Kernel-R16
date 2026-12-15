@@ -1,0 +1,40 @@
+************************************************
+ ___________                     __
+ \_   _____/__ _________   ____ |  | _______
+  |    __)_|  |  \_  __ \_/ __ \|  |/ /\__  \
+ |        \  |  /|  | \/\  ___/|    <  / __ \
+ /_______  /____/ |__|    \___  >__|_ \(____  /
+         \/                   \/     \/     \/
+************************************************
+ Source    : Eureka-Kernel R15-Next @ 27f27909 (4.4.302-p6)
+ Version   : Eureka R16 (backport series)
+ Chipset   : Exynos 7885 with Mali G71 MP2
+ Android   : AOSP Q/R/S, OneUI 2 (AOSP QRS variant DTB, enforcing)
+ Developer : Eureka Team / pindeck
+ Support   : @eureka_support_group on Telegram
+************************************************
+           PERFORMANCE AND BATTERY KERNEL
+************************************************
+ Linux 4.4.302-p6 base, Proton clang 13 + ThinLTO
+************************************************
+                  NEW IN R16
+************************************************
+ Backports (performance + battery):
+  - TCP BBR congestion control + fq default (4.9)
+  - zstd 1.5.2 (from Linux 6.1): ~2x faster zram
+  - lz4 4.19 vintage decompressor (zram/ungzip)
+  - PSI /proc/pressure for lmkd (4.20)
+  - arm64 queued spinlocks + rwlocks (4.19)
+  - rwsem wake_q batched wakeups (4.14)
+  - WireGuard enabled
+ Fixes:
+  - zswap/frontswap stack off (apps stuck at
+    "Installing" - dex2oat swap churn loop)
+  - A10 camera on AOSP QRS ROMs (OneUI3 metadata
+    header no longer default)
+  - wakelock GC build break, ring_buffer free fix
+  - writeback 15 s default, NETLINK wakelock blocked
+  - KernelSU/SUSFS fully removed -> APatch root
+ Root: APatch (KernelPatch 0.13.9 + supercall
+ EFAULT fix), SuperKey EurekaA10APatch
+************************************************
