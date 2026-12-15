@@ -548,6 +548,53 @@ static inline int atomic_dec_if_positive(atomic_t *v)
 }
 #endif
 
+
+#ifndef atomic_try_cmpxchg
+
+#define __atomic_try_cmpxchg(type, _p, _po, _n)				\
+({									\
+	typeof(_po) __po = (_po);					\
+	typeof(*(_po)) __r, __o = *__po;				\
+	__r = atomic_cmpxchg##type((_p), __o, (_n));			\
+	if (unlikely(__r != __o))					\
+		*__po = __r;						\
+	likely(__r == __o);						\
+})
+
+#define atomic_try_cmpxchg(_p, _po, _n)		__atomic_try_cmpxchg(, _p, _po, _n)
+#define atomic_try_cmpxchg_relaxed(_p, _po, _n)	__atomic_try_cmpxchg(_relaxed, _p, _po, _n)
+#define atomic_try_cmpxchg_acquire(_p, _po, _n)	__atomic_try_cmpxchg(_acquire, _p, _po, _n)
+#define atomic_try_cmpxchg_release(_p, _po, _n)	__atomic_try_cmpxchg(_release, _p, _po, _n)
+
+#else /* atomic_try_cmpxchg */
+#define atomic_try_cmpxchg_relaxed	atomic_try_cmpxchg
+#define atomic_try_cmpxchg_acquire	atomic_try_cmpxchg
+#define atomic_try_cmpxchg_release	atomic_try_cmpxchg
+#endif /* atomic_try_cmpxchg */
+
+#ifndef atomic_cond_read_relaxed
+#define atomic_cond_read_relaxed(v, c)	smp_cond_load_relaxed(&(v)->counter, (c))
+#endif
+
+#ifndef atomic_fetch_or
+/* 4.4 lacks atomic_fetch_or(); provide the cmpxchg-loop fallback
+ * (arm64 4.4 cmpxchg is fully ordered, so this is SC-safe). */
+static inline int atomic_fetch_or(int i, atomic_t *v)
+{
+	int val, new;
+
+	do {
+		val = atomic_read(v);
+		new = val | i;
+	} while (atomic_cmpxchg(v, val, new) != val);
+	return val;
+}
+#endif
+
+#ifndef atomic_fetch_or_acquire
+/* 4.4 arm64 atomic RMW ops are fully ordered; alias to the default */
+#define atomic_fetch_or_acquire(i, v)	atomic_fetch_or(i, v)
+#endif
 #define atomic_cond_read_acquire(v, c)	smp_cond_load_acquire(&(v)->counter, (c))
 
 #ifdef CONFIG_GENERIC_ATOMIC64
