@@ -4565,7 +4565,6 @@ CONFIG_TZIC_USE_TRUSTONIC=y
 # CONFIG_TZIC_DEFAULT is not set
 
 #
-# KernelSU
 #
 
 #
