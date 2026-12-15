@@ -1,55 +1,35 @@
-Eureka R16 for Galaxy A10 (SM-A105x) - changelog
-================================================
+Eureka R16.2-Diag for Galaxy A10 (SM-A105x) - changelog
+=======================================================
+
+DIAGNOSTIC BUILD: R16 froze at the Samsung logo on first flash, both
+with the R16 dtb/dtbo (v1 zip) and with the dtb/dtbo partitions left
+untouched (SysDTB zip). This build bisects the kernel itself by
+removing the three early-boot-risk backports from R16:
+
+REVERTED in R16.2 (prime stuck-at-logo suspects):
+- arm64 queued spinlocks + queued rwlocks (4.19 backport) -> back to
+  the stock 4.4 ticket spinlocks / arch rwlocks. A bug here deadlocks
+  SMP bringup before the display driver ever runs -> logo hang.
+- rwsem wake_q batched wakeups (4.14 backport) -> back to the 4.4
+  rwsem-xadd. A bug here deadlocks init (mmap_sem) -> logo hang.
+- PSI pressure stall information (4.20 backport) -> removed. Hooks
+  scheduler core, page_alloc, vmscan, workqueue -> early hang risk.
+
+KEPT (identical to R16):
+- TCP BBR + fq, zstd 1.5.2, lz4 4.19, WireGuard
+- zswap/frontswap off fix, camera header fix, writeback 15 s,
+  NETLINK wakelock blocker, KernelSU/SUSFS removal
+- HZ 300, schedutil + SCHED_TUNE, anxiety I/O (R15X-proven profile)
+- SysDTB packaging: only boot is flashed, dtb/dtbo partitions stay
+  as your ROM left them
 
 Base: Eureka-Kernel R15-Next @ 27f27909, Linux 4.4.302-p6,
 Proton clang 13.0.0 + ThinLTO.
 
-Backported for performance and battery:
-- TCP BBR + delivery-rate sampling (from Linux 4.9), default
-  congestion control with fq pacing qdisc; cubic/fq_codel stay
-  compiled and switchable at runtime
-- zstd 1.5.2 (from Linux 6.1): ~2x faster compression, better
-  ratio for the zstd-backed zram
-- lz4 4.19-vintage decompressor (zram/unc, faster + hardened,
-  incl. a real decompress-success bug fix in the old shim)
-- PSI (from Linux 4.20/5.4): /proc/pressure/{cpu,memory,io} so
-  Android 11 lmkd can kill proactively (ro.lmk.use_psi=true)
-- arm64 queued spinlocks + queued rwlocks (from Linux 4.19):
-  less cacheline ping-pong under binder/GC/sqlite contention
-- rwsem wake_q batched wakeups (from Linux 4.14): helps
-  mmap_sem-heavy workloads
-- WireGuard in-tree driver enabled
-- writeback interval default 15 s (batch flash writes, battery)
-- Boeffla wakelock blocker: NETLINK added to the default block list
-
-Fixed:
-- STUCK AT SAMSUNG LOGO (R16 v1): the zip flashed its own dtb.img +
-  dtbo.img (AOSP-QRS variant, DTB5 "Stability V2" clocks) over the
-  dtb/dtbo partitions; on setups whose ROM expects different blobs
-  the kernel froze at the Samsung logo right after flashing. The R16
-  SysDTB build ships ONLY the kernel Image: dtb/dtbo partitions are
-  never touched, the kernel keeps using whatever your ROM flashed.
-  Missing Eureka DT nodes degrade gracefully (audio codec defaults
-  to OneUI 2 behavior, cpufreq uses the stock OPP tables).
-- Apps stuck at "Installing" forever: the R15-Next defconfig enabled
-  the frontswap/zswap stack; with zswap default-on, every swapped page
-  got intercepted into a ~400 MB RAM pool and re-written to zram in a
-  synchronous churn loop (dex2oat hits it hardest). Whole stack off
-  (R8.0 parity).
-- Camera dead on AOSP Q/R/S ROMs: ONEUI3_FIMC_IS2_CAMERA_HEADER was
-  default y, shifting the kernel<->HAL camera2_stream metadata ABI.
-  Default n now; OneUI3/R-vendor builds enable it explicitly.
-- kernel/power/wakelock.c dangling do_gc label (build break)
-- ring_buffer.c free of a non-existent cpu_buffer->free_page member
-- KernelSU and SUSFS fully removed (source hooks, Kconfig, Makefile,
-  defconfig stubs). Rooting via APatch instead: KernelPatch 0.13.9
-  with the compat_copy_to_user supercall EFAULT fix for this 4.4
-  tree, pre-patched into the APatch zip (SuperKey on the recovery
-  screen), KALLSYMS_ALL for symbol resolution.
-
-Profile: HZ 300, schedutil default governor + SCHED_TUNE,
-anxiety default I/O scheduler, SysDTB packaging (no dtb/dtbo
-shipped or flashed - your ROM's stay in place; cpufreq falls back
-to the OPP tables in your current dtb), SELinux enforcing.
+If R16.2 boots where R16 hung: the culprit is one of the three
+reverted backports (add them back one at a time to find which).
+If R16.2 also hangs: the problem is outside those backports -
+next suspects are the kpimg (test the NoRoot zip) or the R16
+tuning fragments vs the R15-Next base.
 
 To report: @eureka_support_group on Telegram.
