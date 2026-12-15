@@ -60,13 +60,8 @@ fi
 flash_boot;
 
 ui_print " ";
-ui_print "- Installing/updating Eureka dtb";
-ui_print " ";
-flash_dtb;
-
-ui_print "- Installing/updating Eureka dtbo";
-ui_print " ";
-flash_dtbo;
+ui_print "- Keeping your current dtb/dtbo (NOT flashed/overwritten)";
+ui_print "  (kernel uses the dtb/dtbo already on your system)";
 
 ## Copy additional files to internal storage
 cp /tmp/anykernel/tools/espectrum.zip /data/media/0/enable_spectrum_support.zip;

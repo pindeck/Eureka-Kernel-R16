@@ -23,6 +23,14 @@ Backported for performance and battery:
 - Boeffla wakelock blocker: NETLINK added to the default block list
 
 Fixed:
+- STUCK AT SAMSUNG LOGO (R16 v1): the zip flashed its own dtb.img +
+  dtbo.img (AOSP-QRS variant, DTB5 "Stability V2" clocks) over the
+  dtb/dtbo partitions; on setups whose ROM expects different blobs
+  the kernel froze at the Samsung logo right after flashing. The R16
+  SysDTB build ships ONLY the kernel Image: dtb/dtbo partitions are
+  never touched, the kernel keeps using whatever your ROM flashed.
+  Missing Eureka DT nodes degrade gracefully (audio codec defaults
+  to OneUI 2 behavior, cpufreq uses the stock OPP tables).
 - Apps stuck at "Installing" forever: the R15-Next defconfig enabled
   the frontswap/zswap stack; with zswap default-on, every swapped page
   got intercepted into a ~400 MB RAM pool and re-written to zram in a
@@ -40,8 +48,8 @@ Fixed:
   screen), KALLSYMS_ALL for symbol resolution.
 
 Profile: HZ 300, schedutil default governor + SCHED_TUNE,
-anxiety default I/O scheduler, DTB 5 "Stability V2" clocks
-(little 546-1690 MHz, big 520-2080 MHz, GPU highspeed 1200 MHz),
-AOSP Q/R/S variant 2, SELinux enforcing.
+anxiety default I/O scheduler, SysDTB packaging (no dtb/dtbo
+shipped or flashed - your ROM's stay in place; cpufreq falls back
+to the OPP tables in your current dtb), SELinux enforcing.
 
 To report: @eureka_support_group on Telegram.

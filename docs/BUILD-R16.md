@@ -77,29 +77,50 @@ defaults, crypto CE, WireGuard, sdFAT/NTFS, HID gamepads, PSI, SCHEDSTATS off.
 
 ## 4. Deliverables
 
+**R16.1 SysDTB repack (current)** — first flash report: device froze at
+the Samsung logo (no bootloop). Cause: the R16 v1 zip flashed its own
+`dtb.img`/`dtbo.img` (AOSP-QRS variant + DTB5 clocks) over the dtb/dtbo
+partitions, which didn't match that device's ROM. Fix: **the zip now
+ships only the kernel Image — dtb/dtbo partitions are never touched**;
+the kernel keeps using whatever the ROM already has (missing Eureka DT
+nodes degrade gracefully: audio codec defaults to OneUI 2 behavior,
+cpufreq falls back to the stock OPP tables). Rebuild with
+`scripts/package_zips.sh` (set `WITH_DTB=1` for the old full variant).
+
 | File | SHA-256 |
 |---|---|
-| `Eureka_R16_A10_QRS_DTB5-StabilityV2_Enforcing_APatch.zip` | `5a7e2856a31e8687dcf7d1c4db871b481a4114bd0b46f96333d16cf46df6bc4c` |
-| `Eureka_R16_A10_QRS_DTB5-StabilityV2_Enforcing_NoRoot.zip` | `315f41b57984b6af70254a41e84e0b7d449378e0f57edaf49e1e58f2464ed99b` |
+| `Eureka_R16_A10_SysDTB_Enforcing_APatch.zip` | `825888012c524579ed4bef7f6393c3f6b7d53f2e18b2e107abdee9c116da1198` |
+| `Eureka_R16_A10_SysDTB_Enforcing_NoRoot.zip` | `ed1be51dec39daac4ed8f20ef76c5ee10d9de68b7992257aa92bca5bdc90e3e2` |
 | `APatch_11282_manager.apk` | (6,716,426 B — the exact 11282 release APK) |
 | `R16_tuning.sh` / `R16_qol.sh` | runtime profile switcher / QOL helpers |
-| `raw_artifacts/Image.R16.clean` | 30,497,888 B |
-| `raw_artifacts/Image.R16.APatch` | 30,795,248 B |
+| `raw_artifacts/Image.R16.clean` | 30,497,888 B (unchanged — same kernel as v1) |
+| `raw_artifacts/Image.R16.APatch` | 30,795,248 B (unchanged — same kernel as v1) |
 | `raw_artifacts/kpimg-0.13.9-EFAULTfix` | 296,304 B |
+
+The kernel Image itself is byte-identical to the v1 build — only the
+installer payload changed (no dtb/dtbo, `anykernel.sh` without
+`flash_dtb`/`flash_dtbo`). If your dtb/dtbo partitions were already
+overwritten by the v1 zip, restore them from your ROM/firmware (e.g.
+Odin re-flash of the dtb/dtbo files) before flashing the SysDTB zip.
 
 ## 5. Flashing
 
-1. Back up boot/dtb/dtbo, then in TWRP/OrangeFox flash
-   `Eureka_R16_…_APatch.zip` (the installer prints the SuperKey).
-2. Boot — `uname -r` → `4.4.302-p6-Eureka_R16`.
-3. Install `APatch_11282_manager.apk` (11282 or newer), enter SuperKey
+1. (Only if you flashed the broken R16 v1 zip) Restore your ROM's
+   dtb/dtbo partitions first — Odin-flash the stock `dtb.img`/
+   `dtbo.img` from your current firmware, or reflash your ROM. The
+   SysDTB zip does NOT repair them; it just stops overwriting them.
+2. In TWRP/OrangeFox flash `Eureka_R16_A10_SysDTB_Enforcing_APatch.zip`
+   (the installer prints the SuperKey). Only boot is written — dtb and
+   dtbo partitions are left exactly as they are.
+3. Boot — `uname -r` → `4.4.302-p6-Eureka_R16`.
+4. Install `APatch_11282_manager.apk` (11282 or newer), enter SuperKey
    `EurekaA10APatch` → root is live. Superuser list and su path work
    (the EFAULT fix); no "update KernelPatch" nag.
-4. Modules: install a metamodule (meta-overlayfs / meta-magic_mount) from
+5. Modules: install a metamodule (meta-overlayfs / meta-magic_mount) from
    the manager first, then APModules mount normally. KPM is GKI-only —
    does not work on 4.4.
-5. NoRoot zip = same kernel, unpatched (unroot / rollback).
-6. Optional: `su -c 'sh R16_tuning.sh performance'` (balanced is the
+6. NoRoot zip = same kernel, unpatched (unroot / rollback).
+7. Optional: `su -c 'sh R16_tuning.sh performance'` (balanced is the
    compiled-in default); BBR is runtime-revertible via
    `sysctl -w net.ipv4.tcp_congestion_control=cubic`.
 

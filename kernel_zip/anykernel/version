@@ -9,7 +9,8 @@
  Source    : Eureka-Kernel R15-Next @ 27f27909 (4.4.302-p6)
  Version   : Eureka R16 (backport series)
  Chipset   : Exynos 7885 with Mali G71 MP2
- Android   : AOSP Q/R/S, OneUI 2 (AOSP QRS variant DTB, enforcing)
+ Android   : uses your current dtb/dtbo (SysDTB build, no
+             dtb/dtbo flashed - keeps your ROM's partitions)
  Developer : Eureka Team / pindeck
  Support   : @eureka_support_group on Telegram
 ************************************************
@@ -28,6 +29,14 @@
   - rwsem wake_q batched wakeups (4.14)
   - WireGuard enabled
  Fixes:
+  - ZIP NO LONGER FLASHES dtb/dtbo: R16 v1 shipped
+    a AOSP-QRS DTB5 dtb/dtbo pair that froze some
+    setups at the Samsung logo. This SysDTB build
+    only writes the boot image (kernel); the dtb
+    and dtbo partitions keep whatever your ROM
+    already has. Kernel defaults apply for missing
+    Eureka DT nodes (audio codec falls back to
+    OneUI 2, cpufreq to stock tables).
   - zswap/frontswap stack off (apps stuck at
     "Installing" - dex2oat swap churn loop)
   - A10 camera on AOSP QRS ROMs (OneUI3 metadata
