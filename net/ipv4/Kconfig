@@ -508,6 +508,18 @@ config TCP_CONG_WESTWOOD
 	TCP Westwood+ significantly increases fairness wrt TCP Reno in
 	wired networks and throughput over wireless links.
 
+config TCP_CONG_BBR
+	tristate "BBR TCP"
+	depends on !MPTCP
+	default n
+	---help---
+	  BBR (Bottleneck Bandwidth and RTT) TCP congestion control aims to
+	  maximize network utilization and minimize queues and delays. It
+	  builds an explicit model of the network bottleneck and paces
+	  packets to match that model. Backported from Linux 4.9.
+
+	  Note: BBR requires pacing, use it together with the fq qdisc.
+
 config TCP_CONG_HTCP
         tristate "H-TCP"
         default m
