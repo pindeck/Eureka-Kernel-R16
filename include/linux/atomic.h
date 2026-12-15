@@ -576,6 +576,10 @@ static inline int atomic_dec_if_positive(atomic_t *v)
 #define atomic_cond_read_relaxed(v, c)	smp_cond_load_relaxed(&(v)->counter, (c))
 #endif
 
+#ifndef atomic_long_fetch_add
+#define atomic_long_fetch_add(i, v)	(atomic_long_add_return(i, v) - (i))
+#endif
+
 #ifndef atomic_fetch_or
 /* 4.4 lacks atomic_fetch_or(); provide the cmpxchg-loop fallback
  * (arm64 4.4 cmpxchg is fully ordered, so this is SC-safe). */

@@ -3320,6 +3320,37 @@ static int match_held_lock(struct held_lock *hlock, struct lockdep_map *lock)
 	return 0;
 }
 
+/*
+ * Simplified lock_downgrade() (upstream 4.14); the 4.4 lockdep
+ * internals do not have find_held_lock()/reacquire_held_locks(),
+ * so just switch the read flag in place.
+ */
+void lock_downgrade(struct lockdep_map *lock, unsigned long ip)
+{
+	struct task_struct *curr = current;
+	unsigned long flags;
+	int i;
+
+	if (unlikely(current->lockdep_recursion))
+		return;
+
+	raw_local_irq_save(flags);
+	current->lockdep_recursion = 1;
+	for (i = 0; i < curr->lockdep_depth; i++) {
+		struct held_lock *hlock = curr->held_locks + i;
+
+		if (hlock->instance == lock) {
+			WARN(hlock->read, "downgrading a read lock");
+			hlock->read = 1;
+			hlock->acquire_ip = ip;
+			break;
+		}
+	}
+	current->lockdep_recursion = 0;
+	raw_local_irq_restore(flags);
+}
+EXPORT_SYMBOL(lock_downgrade);
+
 static int
 __lock_set_class(struct lockdep_map *lock, const char *name,
 		 struct lock_class_key *key, unsigned int subclass,
