@@ -950,21 +950,6 @@ void wq_worker_sleeping(struct task_struct *task)
 	}
 }
 
-
-/**
- * wq_worker_last_func - retrieve worker's last work function
- * @task: Task to retrieve last work function of.
- *
- * Determine the last function a worker executed. This is called
- * from the scheduler to get a worker's last known identity.
- */
-work_func_t wq_worker_last_func(struct task_struct *task)
-{
-	struct worker *worker = kthread_data(task);
-
-	return worker->last_func;
-}
-
 /**
  * worker_set_flags - set worker flags and adjust nr_running accordingly
  * @worker: self
@@ -2187,7 +2172,6 @@ __acquires(&pool->lock)
 
 	/* we're done with it, release */
 	hash_del(&worker->hentry);
-	worker->last_func = worker->current_func;
 	worker->current_work = NULL;
 	worker->current_func = NULL;
 	worker->current_pwq = NULL;

@@ -1720,13 +1720,7 @@ struct task_struct {
 
 	/* unserialized, strictly 'current' */
 	unsigned in_execve:1; /* bit to tell LSMs we're in execve */
-	unsigned		in_iowait:1;
-#ifdef CONFIG_PSI
-	/* Pressure stall state */
-	unsigned int		psi_flags;
-	unsigned in_memstall:1;		/* stalled due to lack of memory */
-	unsigned sched_psi_wake_requeue:1;
-#endif
+	unsigned in_iowait:1;
 #ifdef CONFIG_MEMCG
 	unsigned memcg_may_oom:1;
 #endif
