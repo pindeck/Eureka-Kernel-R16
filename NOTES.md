@@ -59,3 +59,36 @@ run "./build.sh dtb"
 
 To regenerate all prebuilt custom DTBs in the source (Sound driver compatibility and selinux type are already taken care by the script!):
 run "./build.sh dtb auto"
+
+## Rooting (APatch) - replaces KernelSU/SUSFS
+
+This kernel no longer carries any KernelSU or SUSFS integration. It is
+rooted with APatch instead:
+
+1. Build the kernel as usual and flash the boot image.
+2. Install the APatch app (https://github.com/bmax121/APatch) and patch
+   the boot image with KernelPatch (KP) from the app; APatch patches the
+   kernel binary directly and needs no source-side hooks.
+3. CONFIG_KALLSYMS=y and CONFIG_KALLSYMS_ALL=y are enabled in all
+   defconfigs so KernelPatch can resolve symbols in the built image.
+
+Do not strip symbols from the built Image (objcopy -S) if you want the
+most reliable KP experience.
+
+## Backported features in this tree (from upstream Linux)
+
+- TCP BBR congestion control + delivery-rate sampling (from 4.9);
+  select with: sysctl -w net.ipv4.tcp_congestion_control=bbr and
+  net.core.default_qdisc=fq (both BBR and cubic are built, cubic stays
+  the default). BBR is incompatible with MPTCP (both use the same
+  skb cb storage).
+- WireGuard is compiled in (CONFIG_WIREGUARD=y).
+- zstd 1.5.2 (from 6.1) - zram's default compressor is much faster now.
+- lz4 updated to the 4.19 implementation.
+- PSI (/proc/pressure/{cpu,memory,io}, from 4.20/5.4, global accounting);
+  Android 11 lmkd can use it via ro.lmk.use_psi=true.
+- arm64 queued spinlocks + queued rwlocks (from 4.19) instead of ticket
+  locks - less cacheline bouncing on the 8-core big.LITTLE.
+- rwsem wakeup logic updated to the 4.14 wake_q batched-wakeup
+  implementation (less wait_lock hold time; helps mmap_sem users).
+- SCHEDSTATS is disabled in release defconfigs (context-switch overhead).
