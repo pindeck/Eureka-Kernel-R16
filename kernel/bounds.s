@@ -11,7 +11,7 @@
 	.global	main
 	.type	main, %function
 main:
-.LFB263:
+.LFB151:
 	.cfi_startproc
 // kernel/bounds.c:18: 	DEFINE(NR_PAGEFLAGS, __NR_PAGEFLAGS);
 #APP
@@ -39,7 +39,7 @@ main:
 	mov	w0, 0	//,
 	ret	
 	.cfi_endproc
-.LFE263:
+.LFE151:
 	.size	main, .-main
 	.ident	"GCC: (Buildroot 2021.11-12449-g1bef613319) 13.3.0"
 	.section	.note.GNU-stack,"",@progbits

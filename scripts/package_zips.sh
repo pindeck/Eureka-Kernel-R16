@@ -21,10 +21,12 @@ OUTDIR="${1:?usage: package_zips.sh <output-dir> [superkey]}"
 SKEY="${2:-${APATCH_SUPERKEY:-EurekaA10APatch}}"
 AK="$ROOT/kernel_zip/anykernel"
 
-if [ "${WITH_DTB:-0}" = "1" ]; then
-	NAME="Eureka_R16_A10_QRS_DTB5-StabilityV2_Enforcing"
+if [ -n "$ZIP_NAME" ]; then
+        NAME="$ZIP_NAME"
+elif [ "${WITH_DTB:-0}" = "1" ]; then
+        NAME="Eureka_R16_A10_QRS_DTB5-StabilityV2_Enforcing"
 else
-	NAME="Eureka_R16_A10_SysDTB_Enforcing"
+        NAME="Eureka_R16_A10_SysDTB_Enforcing"
 fi
 
 mkdir -p "$OUTDIR"
@@ -33,29 +35,29 @@ mkdir -p "$OUTDIR"
 [ -f "$AK/Image" ] || { echo "missing $AK/Image - run scripts/build_a10.sh first"; exit 1; }
 [ -f "$AK/anykernel.sh" ] || { echo "missing $AK/anykernel.sh"; exit 1; }
 [ -f "$ROOT/apatch/bin/kpimg-0.13.9-EFAULTfix" ] || {
-	echo "missing kpimg - run apatch/build_kpimg.sh first"; exit 1; }
+        echo "missing kpimg - run apatch/build_kpimg.sh first"; exit 1; }
 if [ "${WITH_DTB:-0}" = "1" ]; then
-	for f in dtb.img dtbo.img; do
-		[ -f "$AK/$f" ] || { echo "missing $AK/$f - run scripts/build_a10.sh dtb first"; exit 1; }
-	done
+        for f in dtb.img dtbo.img; do
+                [ -f "$AK/$f" ] || { echo "missing $AK/$f - run scripts/build_a10.sh dtb first"; exit 1; }
+        done
 fi
 
 clean_image="$ROOT/out/arch/arm64/boot/Image"
 
 # stage dtb files in or out of the zip payload
 if [ "${WITH_DTB:-0}" = "1" ]; then
-	rm -f "$AK/.nodtb" 2>/dev/null || true
+        rm -f "$AK/.nodtb" 2>/dev/null || true
 else
-	# keep the tree copies, just hide them from the zip
-	for f in dtb.img dtbo.img; do
-		[ -f "$AK/$f" ] && mv -f "$AK/$f" "$AK/$f.hidden"
-	done
+        # keep the tree copies, just hide them from the zip
+        for f in dtb.img dtbo.img; do
+                [ -f "$AK/$f" ] && mv -f "$AK/$f" "$AK/$f.hidden"
+        done
 fi
 
 restore_dtb() {
-	for f in dtb.img dtbo.img; do
-		[ -f "$AK/$f.hidden" ] && mv -f "$AK/$f.hidden" "$AK/$f"
-	done
+        for f in dtb.img dtbo.img; do
+                [ -f "$AK/$f.hidden" ] && mv -f "$AK/$f.hidden" "$AK/$f"
+        done
 }
 trap restore_dtb EXIT
 

@@ -277,8 +277,6 @@ extern void lockdep_on(void);
  * to lockdep:
  */
 
-extern void lock_downgrade(struct lockdep_map *lock, unsigned long ip);
-
 extern void lockdep_init_map(struct lockdep_map *lock, const char *name,
 			     struct lock_class_key *key, int subclass);
 
@@ -398,7 +396,6 @@ static inline void lockdep_on(void)
 # define lock_acquire(l, s, t, r, c, n, i)	do { } while (0)
 # define lock_release(l, n, i)			do { } while (0)
 # define lock_set_class(l, n, k, s, i)		do { } while (0)
-# define lock_downgrade(l, i)		do { } while (0)
 # define lock_set_subclass(l, s, i)		do { } while (0)
 # define lockdep_set_current_reclaim_state(g)	do { } while (0)
 # define lockdep_clear_current_reclaim_state()	do { } while (0)
@@ -466,18 +463,6 @@ do {								\
 
 #define LOCK_CONTENDED(_lock, try, lock) \
 	lock(_lock)
-#define LOCK_CONTENDED_RETURN(_lock, try, lock) \
-({ \
-	int ____err = 0; \
-	if (!try(_lock)) { \
-		lock_contended(&(_lock)->dep_map, _RET_IP_); \
-		____err = lock(_lock); \
-	} \
-	if (!____err) \
-		lock_acquired(&(_lock)->dep_map, _RET_IP_); \
-	____err; \
-})
-
 
 #endif /* CONFIG_LOCK_STAT */
 

@@ -7,7 +7,7 @@
          \/                   \/     \/     \/
 ************************************************
  Source    : Eureka-Kernel R15-Next @ 27f27909 (4.4.302-p6)
- Version   : Eureka R16 (backport series)
+ Version   : Eureka R16.2-Diag (stuck-at-logo bisect)
  Chipset   : Exynos 7885 with Mali G71 MP2
  Android   : uses your current dtb/dtbo (SysDTB build, no
              dtb/dtbo flashed - keeps your ROM's partitions)
@@ -17,6 +17,18 @@
            PERFORMANCE AND BATTERY KERNEL
 ************************************************
  Linux 4.4.302-p6 base, Proton clang 13 + ThinLTO
+************************************************
+                  NEW IN R16.2-DIAG
+************************************************
+ DIAGNOSTIC BUILD (R16 hung at the Samsung logo
+ even with the dtb/dtbo untouched). This build
+ removes the three early-boot-risk backports:
+  - arm64 queued spinlocks/rwlocks -> ticket
+  - rwsem wake_q -> 4.4 stock
+  - PSI -> off
+ Everything else is identical to R16 (BBR, zstd,
+ lz4, fixes, APatch). If R16.2 boots where R16
+ hung, the culprit is one of those three.
 ************************************************
                   NEW IN R16
 ************************************************

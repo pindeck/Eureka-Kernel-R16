@@ -139,26 +139,3 @@ do {									\
 #endif	/* __ASSEMBLY__ */
 
 #endif	/* __ASM_BARRIER_H */
-
-#ifndef smp_cond_load_relaxed
-#define smp_cond_load_relaxed(ptr, cond_expr) ({		\
-	typeof(ptr) __PTR = (ptr);				\
-	typeof(*ptr) VAL;					\
-	for (;;) {						\
-		VAL = READ_ONCE(*__PTR);			\
-		if (cond_expr)					\
-			break;					\
-		cpu_relax();					\
-	}							\
-	VAL;							\
-})
-#endif
-
-#ifndef smp_cond_load_acquire
-#define smp_cond_load_acquire(ptr, cond_expr) ({		\
-	typeof(*ptr) _val;					\
-	_val = smp_cond_load_relaxed(ptr, cond_expr);		\
-	barrier();						\
-	_val;							\
-})
-#endif

@@ -64,8 +64,6 @@ want_y CONFIG_TCP_CONG_CUBIC
 echo "== zram / compression backports =="
 want_y CONFIG_ZRAM
 want_val CONFIG_ZRAM_DEF_COMP "lz4"
-want_y CONFIG_PSI
-want_n CONFIG_PSI_DEFAULT_DISABLED
 
 echo "== misc pins =="
 want_y CONFIG_WIREGUARD

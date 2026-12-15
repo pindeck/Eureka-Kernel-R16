@@ -103,6 +103,44 @@ installer payload changed (no dtb/dtbo, `anykernel.sh` without
 overwritten by the v1 zip, restore them from your ROM/firmware (e.g.
 Odin re-flash of the dtb/dtbo files) before flashing the SysDTB zip.
 
+**R16.2-Diag (current)** — second flash report: still frozen at the
+Samsung logo even with the dtb/dtbo partitions untouched. That leaves
+the kernel itself. The three early-boot-risk backports are now reverted
+on branch `R16-diag`:
+
+- arm64 queued spinlocks + queued rwlocks (4.19) -> stock 4.4 ticket locks
+- rwsem wake_q (4.14) -> stock Samsung 4.4 rwsem-xadd
+- PSI (4.20/5.4) -> removed
+
+Everything else is identical to R16 (BBR, zstd 1.5.2, lz4, WireGuard,
+zswap-off fix, camera fix, HZ 300 / schedutil / anxiety profile).
+Verified in the built System.map: 0 qspinlock/psi symbols, BBR (20) and
+zstd (71) symbols present. `uname -r` shows
+`4.4.302-p6-Eureka_R16-diag` — that string confirms you booted the
+diagnostic kernel. Also note: the sandbox that built R16 was recycled
+and its Proton clang lost the clang-builtin `std*` headers; they were
+restored from the host GCC resource dir before this build (compile
+round-trip verified), which is worth knowing when reproducing.
+
+| File | SHA-256 |
+|---|---|
+| `Eureka_R16.2-Diag_A10_SysDTB_Enforcing_APatch.zip` | `1852aad3d714e57879f3a8b53bdadfe0349cf17c298c613ae8e25ea21ea6f975` |
+| `Eureka_R16.2-Diag_A10_SysDTB_Enforcing_NoRoot.zip` | `4198e89b6538738bee423796672b0be315dc08eee38b18ff5af3082ce8393398` |
+
+**How to use the diagnostic** (test in this order):
+
+1. Restore your ROM's dtb/dtbo partitions (Odin re-flash) — this is a
+   precondition, the R16-v1 zip overwrote them.
+2. Flash `Eureka_R16.2-Diag_..._NoRoot.zip` — clean kernel, no APatch.
+   - Boots -> the culprit is the kpimg (APatch patch). Flash the
+     R16.2-Diag APatch zip to confirm, then we fix kpimg.
+   - Hangs -> flash R16 SysDTB **NoRoot** (full backports, no kpimg)
+     for comparison; if that hangs too, the bug is in the backports
+     and R16.2 boots; if R16 NoRoot boots but R16.2 hangs, something
+     about the revert itself — report back.
+3. If R16.2-Diag APatch boots but R16 APatch hangs, the culprit is one
+   of the three reverted backports — add them back one at a time.
+
 ## 5. Flashing
 
 1. (Only if you flashed the broken R16 v1 zip) Restore your ROM's

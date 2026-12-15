@@ -452,24 +452,6 @@ config TASKSTATS
 
 	  Say N if unsure.
 
-config PSI
-	bool "Pressure stall information tracking"
-	help
-	  Collect metrics of how long tasks have been stalled due to
-	  waiting for CPU time, or due to IO/memory. This information
-	  is used by Android's lmkd for proactive low memory killing.
-	  (Backported from Linux 5.4, global accounting only.)
-
-	  Say N if unsure.
-
-config PSI_DEFAULT_DISABLED
-	bool "Disabled by default"
-	depends on PSI
-	help
-	  If set, pressure information tracking will be disabled by
-	  default at boot. Kernel boot parameter psi_enable can be
-	  used to override.
-
 config TASK_DELAY_ACCT
 	bool "Enable per-task delay accounting"
 	depends on TASKSTATS
